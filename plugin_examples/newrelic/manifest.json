@@ -1,0 +1,11 @@
+{
+  "name": "newrelic",
+  "display_name": "New Relic",
+  "description": "New Relic connector: NRQL, entities, tags, APM, browser, infra, logs, synthetics, alerts, muting rules, notifications, dashboards, deployments and raw NerdGraph/REST access with a User API key.",
+  "version": "1.0.0",
+  "entry": "plugin:NewRelicPlugin",
+  "auth_modes": ["api_key"],
+  "min_core_version": "0.1.0",
+  "author": "Custom MCP",
+  "homepage": "https://docs.newrelic.com/docs/apis/nerdgraph/get-started/introduction-new-relic-nerdgraph/"
+}
