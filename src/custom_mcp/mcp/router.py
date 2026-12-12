@@ -74,6 +74,7 @@ from custom_mcp.mcp.adapter import (
     SecretsProvider,
     build_plugin_app,
 )
+from custom_mcp.mcp.multiplexer import CatalogEntry, build_multiplexer_app
 from custom_mcp.plugins.host import PluginHost
 from custom_mcp.plugins.manager import is_valid_slug
 from custom_mcp.plugins.runtime import PluginRuntime
@@ -81,6 +82,8 @@ from custom_mcp.plugins.runtime import PluginRuntime
 logger = get_logger("mcp.router")
 
 _NOT_FOUND_MESSAGE = "No such MCP endpoint."
+#: Returned when the lazy multiplexer build or its lifespan fails to ready.
+_MULTIPLEXER_UNAVAILABLE_MESSAGE = "The multiplexed MCP endpoint is unavailable."
 #: Only a bounded prefix of an untrusted slug fragment is ever logged.
 _SLUG_LOG_LIMIT = 64
 
@@ -125,6 +128,38 @@ class _Mounted:
     #: waited for before the lifespan is closed.
     drain_spent: bool = False
 
+    @property
+    def label(self) -> str:
+        """Diagnostics label for this generation (the slug)."""
+        return self.slug
+
+
+@dataclass(slots=True)
+class _Multiplexer:
+    """Per-generation bookkeeping for the root ``/mcp`` multiplexer app.
+
+    It shares the owner-task, readiness, drain and in-flight discipline of a
+    per-slug generation but has no slug or plugin runtime of its own.
+    """
+
+    app: StarletteWithLifespan
+    ready: asyncio.Event = field(default_factory=asyncio.Event)
+    retire: asyncio.Event = field(default_factory=asyncio.Event)
+    drain: asyncio.Event = field(default_factory=asyncio.Event)
+    task: asyncio.Task[None] | None = None
+    error: BaseException | None = None
+    inflight: int = 0
+    drain_spent: bool = False
+
+    @property
+    def label(self) -> str:
+        """Diagnostics label for this generation."""
+        return "multiplexer"
+
+
+#: A mounted app generation the shared lifecycle helpers can own and retire.
+_Owned = _Mounted | _Multiplexer
+
 
 class MCPRouter:
     """An ASGI app that serves each loaded plugin's MCP app under ``/mcp/{slug}``."""
@@ -138,6 +173,7 @@ class MCPRouter:
         ready_timeout: float = 10.0,
         secret_strings: SlugSecrets | None = None,
         redact: SlugRedact | None = None,
+        multiplex_enabled: Callable[[str], Awaitable[bool]] | None = None,
     ) -> None:
         if drain_timeout <= 0:
             raise ValueError("drain_timeout must be positive")
@@ -149,8 +185,16 @@ class MCPRouter:
         self._ready_timeout = ready_timeout
         self._secret_strings = secret_strings
         self._redact = redact
+        #: Per-slug toggle controlling inclusion in the root multiplexer. ``None``
+        #: means every mounted plugin is included (unit-test default).
+        self._multiplex_enabled = multiplex_enabled
         self._apps: dict[str, _Mounted] = {}
         self._lock = asyncio.Lock()
+        # The root multiplexer is built lazily on first request (its FastMCP
+        # lifespan needs a running loop, which ``__init__`` does not have). A
+        # dedicated lock keeps a slow build from blocking mount/unmount.
+        self._multiplexer: _Multiplexer | None = None
+        self._mux_lock = asyncio.Lock()
 
     # --- ASGI dispatch --------------------------------------------------
 
@@ -159,12 +203,42 @@ class MCPRouter:
             # The MCP transports used here are HTTP-only; nothing else is served.
             return
 
+        # An empty first path segment (``/mcp``, ``/mcp/``, ``/mcp//``) is the
+        # root multiplexer, not a missing slug.
+        if self._relative(scope) == "":
+            await self._serve_multiplexer(scope, receive, send)
+            return
+
         mounted, child_scope = self._resolve(scope)
         if mounted is None:
             response = error_response(404, "not_found", _NOT_FOUND_MESSAGE)
             await response(scope, receive, send)
             return
 
+        await self._serve_generation(mounted, child_scope, scope, receive, send)
+
+    def _relative(self, scope: Scope) -> str:
+        """Return the request path relative to this router's mount, slash-stripped."""
+        path: str = scope.get("path", "")
+        root_path: str = scope.get("root_path", "")
+        relative: str
+        if root_path and path.startswith(root_path):
+            relative = path[len(root_path) :]
+        elif path.startswith(self._mount_path):
+            relative = path[len(self._mount_path) :]
+        else:
+            relative = path
+        return relative.lstrip("/")
+
+    async def _serve_generation(
+        self,
+        mounted: _Mounted,
+        child_scope: Scope,
+        scope: Scope,
+        receive: Receive,
+        send: Send,
+    ) -> None:
+        """Forward one request to a per-slug generation with POST drain accounting."""
         # Only a POST can carry a JSON-RPC message that invokes a tool (including
         # the 202-Accepted form, whose tool call still runs inside this handler).
         # A GET is the long-lived server-to-client SSE stream: it holds no client
@@ -191,15 +265,7 @@ class MCPRouter:
         Unknown and syntactically invalid slugs both yield ``None`` so the caller
         can emit the uniform JSON 404; an unknown slug must never raise.
         """
-        path = scope.get("path", "")
-        root_path = scope.get("root_path", "")
-        if root_path and path.startswith(root_path):
-            relative = path[len(root_path) :]
-        elif path.startswith(self._mount_path):
-            relative = path[len(self._mount_path) :]
-        else:
-            relative = path
-        relative = relative.lstrip("/")
+        relative = self._relative(scope)
         slug, _, tail = relative.partition("/")
 
         if not is_valid_slug(slug):
@@ -219,11 +285,122 @@ class MCPRouter:
 
         child_scope = dict(scope)
         child_path = f"/{tail}" if tail else "/"
+        root_path: str = scope.get("root_path", "")
         effective_root = root_path or self._mount_path
         child_scope["path"] = child_path
         child_scope["root_path"] = f"{effective_root}/{slug}"
         child_scope["raw_path"] = child_path.encode("utf-8")
         return mounted, child_scope
+
+    # --- root multiplexer ----------------------------------------------
+
+    async def _serve_multiplexer(
+        self, scope: Scope, receive: Receive, send: Send
+    ) -> None:
+        """Serve one request from the lazily-built root multiplexer app."""
+        multiplexer = await self._ensure_multiplexer()
+        if multiplexer is None:
+            response = error_response(
+                503, "unavailable", _MULTIPLEXER_UNAVAILABLE_MESSAGE
+            )
+            await response(scope, receive, send)
+            return
+
+        child_scope = dict(scope)
+        child_scope["path"] = "/"
+        child_scope["root_path"] = self._mount_path
+        child_scope["raw_path"] = b"/"
+
+        if scope.get("method") != "POST":
+            await multiplexer.app(child_scope, receive, send)
+            return
+
+        multiplexer.inflight += 1
+        multiplexer.drain_spent = False
+        try:
+            await multiplexer.app(child_scope, receive, send)
+        finally:
+            multiplexer.inflight -= 1
+            if multiplexer.inflight <= 0:
+                multiplexer.drain.set()
+
+    def _live_multiplexer(self) -> _Multiplexer | None:
+        """Return the published multiplexer generation if it is still alive."""
+        multiplexer = self._multiplexer
+        if multiplexer is None:
+            return None
+        if multiplexer.task is not None and multiplexer.task.done():
+            return None
+        if multiplexer.error is not None:
+            return None
+        return multiplexer
+
+    async def _ensure_multiplexer(self) -> _Multiplexer | None:
+        """Lazily build and enter the multiplexer lifespan (double-checked).
+
+        ``__init__`` runs outside a running loop, so the FastMCP app and its
+        lifespan-owner task are created on the first multiplexer request. A
+        readiness failure returns ``None`` (the caller emits a 503) and leaves no
+        published generation, so a later request retries.
+        """
+        multiplexer = self._live_multiplexer()
+        if multiplexer is not None:
+            return multiplexer
+        async with self._mux_lock:
+            multiplexer = self._live_multiplexer()
+            if multiplexer is not None:
+                return multiplexer
+            app = build_multiplexer_app(
+                self._catalog,
+                self._host,
+                secrets_for=self._secret_strings,
+                redact=self._redact,
+                enabled=self._multiplex_enabled,
+            )
+            multiplexer = _Multiplexer(app=app)
+            multiplexer.task = asyncio.create_task(
+                self._lifespan_owner(multiplexer),
+                name="mcp-lifespan:multiplexer",
+            )
+            if not await self._await_ready(multiplexer):
+                await self._stop(multiplexer)
+                return None
+            self._multiplexer = multiplexer
+            logger.info("mcp_multiplexer_mounted")
+            return multiplexer
+
+    def _catalog(self) -> list[CatalogEntry]:
+        """Return the live mounted tools, sorted by slug then tool name.
+
+        Each entry carries the per-slug in-flight hooks so a multiplexed call is
+        drained like a direct ``/mcp/{slug}`` POST before that generation is
+        sealed/replaced. ``begin_call`` re-arms ``drain_spent`` so a call that
+        starts after a drain is still waited for by the retirement that follows.
+        """
+        entries: list[CatalogEntry] = []
+        for slug in sorted(self._apps):
+            mounted = self._apps[slug]
+
+            def begin_call(_mounted: _Mounted = mounted) -> None:
+                _mounted.inflight += 1
+                _mounted.drain_spent = False
+
+            def end_call(_mounted: _Mounted = mounted) -> None:
+                _mounted.inflight -= 1
+                if _mounted.inflight <= 0:
+                    _mounted.drain.set()
+
+            for tool in mounted.runtime.tools:
+                entries.append(
+                    CatalogEntry(
+                        slug=slug,
+                        tool=tool,
+                        runtime=mounted.runtime,
+                        begin_call=begin_call,
+                        end_call=end_call,
+                    )
+                )
+        return entries
 
     # --- lifecycle ------------------------------------------------------
 
@@ -322,10 +499,17 @@ class MCPRouter:
         async with self._lock:
             mounted = list(self._apps.values())
             self._apps.clear()
+        async with self._mux_lock:
+            multiplexer = self._multiplexer
+            # Clear it so a later startup can lazily re-create it.
+            self._multiplexer = None
+        entries: list[_Owned] = [*mounted]
+        if multiplexer is not None:
+            entries.append(multiplexer)
         loop = asyncio.get_running_loop()
         drain_deadline = loop.time() + self._drain_timeout
         close_deadline = drain_deadline + self._ready_timeout
-        for entry in mounted:
+        for entry in entries:
             with contextlib.suppress(Exception):
                 await self._retire(
                     entry,
@@ -334,7 +518,7 @@ class MCPRouter:
                 )
         logger.info(
             "mcp_router_shutdown",
-            extra={"extra_fields": {"count": len(mounted)}},
+            extra={"extra_fields": {"count": len(entries)}},
         )
 
     async def on_runtime_change(
@@ -366,6 +550,12 @@ class MCPRouter:
         """The published slugs, sorted, for diagnostics and tests."""
         return tuple(sorted(self._apps))
 
+    @property
+    def multiplexer_task(self) -> asyncio.Task[None] | None:
+        """The root multiplexer's lifespan-owner task, if it has been built."""
+        multiplexer = self._multiplexer
+        return multiplexer.task if multiplexer is not None else None
+
     def _secrets_for(self, slug: str) -> SecretsProvider | None:
         """Bind the injected per-slug secret reader for ``build_plugin_app``."""
         provider = self._secret_strings
@@ -379,7 +569,7 @@ class MCPRouter:
 
     # --- owner-task plumbing -------------------------------------------
 
-    async def _lifespan_owner(self, mounted: _Mounted) -> None:
+    async def _lifespan_owner(self, mounted: _Owned) -> None:
         """Enter, hold and exit one mounted app's lifespan in a single task.
 
         The lifespan is closed in *this* coroutine, never via ``ensure_future``/
@@ -403,32 +593,32 @@ class MCPRouter:
             with contextlib.suppress(Exception):
                 await stack.aclose()
 
-    async def _await_ready(self, mounted: _Mounted) -> bool:
+    async def _await_ready(self, mounted: _Owned) -> bool:
         """Wait for lifespan entry; return ``False`` on timeout or failure."""
         try:
             await asyncio.wait_for(mounted.ready.wait(), self._ready_timeout)
         except TimeoutError:
             logger.warning(
                 "mcp_mount_ready_timeout",
-                extra={"extra_fields": {"slug": mounted.slug}},
+                extra={"extra_fields": {"slug": mounted.label}},
             )
             return False
         if mounted.error is not None:
             logger.warning(
                 "mcp_mount_lifespan_failed",
-                extra={"extra_fields": {"slug": mounted.slug}},
+                extra={"extra_fields": {"slug": mounted.label}},
             )
             return False
         return True
 
-    async def _stop(self, mounted: _Mounted) -> None:
+    async def _stop(self, mounted: _Owned) -> None:
         """Retire and join a generation that was never published."""
         mounted.retire.set()
         await self._join(mounted.task, self._ready_timeout)
 
     async def _retire(
         self,
-        mounted: _Mounted,
+        mounted: _Owned,
         *,
         drain_deadline: float | None = None,
         close_deadline: float | None = None,
@@ -442,7 +632,7 @@ class MCPRouter:
         remaining = max(0.0, close_deadline - asyncio.get_running_loop().time())
         await self._join(mounted.task, remaining)
 
-    async def _drain(self, mounted: _Mounted, *, deadline: float | None = None) -> None:
+    async def _drain(self, mounted: _Owned, *, deadline: float | None = None) -> None:
         """Wait (bounded) for in-flight requests to finish, at most once per generation.
 
         The budget is charged to the *generation*, not the call. ``PluginManager``
@@ -465,7 +655,7 @@ class MCPRouter:
                 "mcp_drain_skipped",
                 extra={
                     "extra_fields": {
-                        "slug": mounted.slug,
+                        "slug": mounted.label,
                         "inflight": mounted.inflight,
                     }
                 },
@@ -482,7 +672,7 @@ class MCPRouter:
                     "mcp_drain_timeout",
                     extra={
                         "extra_fields": {
-                            "slug": mounted.slug,
+                            "slug": mounted.label,
                             "inflight": mounted.inflight,
                         }
                     },
@@ -497,7 +687,7 @@ class MCPRouter:
                 await asyncio.wait_for(mounted.drain.wait(), remaining)
         mounted.drain_spent = True
         logger.info(
-            "mcp_drain_complete", extra={"extra_fields": {"slug": mounted.slug}}
+            "mcp_drain_complete", extra={"extra_fields": {"slug": mounted.label}}
         )
 
     async def _join(self, task: asyncio.Task[None] | None, limit: float) -> None:

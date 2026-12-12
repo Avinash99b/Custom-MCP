@@ -283,6 +283,9 @@ def create_app(
             ready_timeout=READY_TIMEOUT_SECONDS,
             secret_strings=logs.redaction_strings,
             redact=logs.redact_secrets,
+            # Let the root ``/mcp`` multiplexer honour each plugin's opt-out
+            # flag. The callable reads live Redis metadata per request.
+            multiplex_enabled=plugin_manager.multiplex_enabled,
         )
     )
     backup_service = BackupService(plugin_manager, sync_redis)

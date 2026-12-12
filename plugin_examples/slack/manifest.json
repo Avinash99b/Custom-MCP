@@ -1,0 +1,11 @@
+{
+  "name": "slack",
+  "display_name": "Slack",
+  "description": "Slack connector: read and post messages, threads, channels, users, reactions, files and usergroups with a bot or user token.",
+  "version": "1.0.0",
+  "entry": "plugin:SlackPlugin",
+  "auth_modes": ["api_key"],
+  "min_core_version": "0.1.0",
+  "author": "Custom MCP",
+  "homepage": "https://api.slack.com/methods"
+}

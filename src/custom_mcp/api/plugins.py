@@ -42,6 +42,8 @@ _LOG_DEFAULT_LIMIT = 50
 _LOG_MAX_LIMIT = 200
 #: Hard limit for the connect/disconnect JSON body (credentials are tiny).
 _CONNECT_BODY_LIMIT = 64 * 1024
+#: Hard limit for the multiplex toggle body (a single boolean).
+_MULTIPLEX_BODY_LIMIT = 4 * 1024
 
 _NO_STORE = {"Cache-Control": "no-store"}
 
@@ -241,6 +243,52 @@ async def connect_plugin(request: Request) -> Response:
     return _json(detail)
 
 
+async def _parse_multiplex_body(request: Request) -> dict[str, Any] | Response:
+    """Read and validate the bounded ``{"enabled": <bool>}`` toggle body."""
+    declared = _declared_length(request)
+    if declared is not None and declared < 0:
+        return plugin_error("invalid_request", "The request body is invalid.")
+    if declared is not None and declared > _MULTIPLEX_BODY_LIMIT:
+        return plugin_error("payload_too_large", "The request body is too large.")
+
+    bounded = Request(
+        request.scope,
+        receive=_BoundedReceive(request._receive, _MULTIPLEX_BODY_LIMIT),
+    )
+    try:
+        raw = await bounded.body()
+    except _BodyTooLargeError:
+        return plugin_error("payload_too_large", "The request body is too large.")
+
+    try:
+        parsed = json.loads(raw) if raw.strip() else None
+    except (TypeError, ValueError):
+        return plugin_error("invalid_request", "The request body is invalid.")
+    if not isinstance(parsed, dict):
+        return plugin_error("invalid_request", "The request body must be a JSON object.")
+
+    enabled = parsed.get("enabled")
+    if not isinstance(enabled, bool):
+        return plugin_error(
+            "invalid_request", "The 'enabled' field must be a boolean."
+        )
+    return {"enabled": enabled}
+
+
+async def set_plugin_multiplex(request: Request) -> Response:
+    """Toggle whether a plugin's tools appear in the multiplexed ``/mcp`` channel."""
+    slug = request.path_params.get("slug", "")
+    if not is_valid_slug(slug):
+        return plugin_error("not_found", "No such plugin.")
+    body = await _parse_multiplex_body(request)
+    if isinstance(body, Response):
+        return body
+    detail = await _manager(request).set_multiplex_enabled(slug, body["enabled"])
+    if detail is None:
+        return plugin_error("not_found", "No such plugin.")
+    return _json(detail)
+
+
 async def disconnect_plugin(request: Request) -> Response:
     """Run ``on_disconnect``, wipe every secret and reset mode/status."""
     slug = request.path_params.get("slug", "")
@@ -352,6 +400,11 @@ plugin_routes = [
     Route("/api/plugins/{slug}/reload", reload_plugin, methods=["POST"]),
     Route("/api/plugins/{slug}/connect", connect_plugin, methods=["POST"]),
     Route("/api/plugins/{slug}/disconnect", disconnect_plugin, methods=["POST"]),
+    Route(
+        "/api/plugins/{slug}/multiplex",
+        set_plugin_multiplex,
+        methods=["POST", "PUT"],
+    ),
     Route("/api/plugins/{slug}/logs", plugin_logs, methods=["GET"]),
     Route("/api/plugins/{slug}", plugin_detail, methods=["GET"]),
     Route("/api/plugins/{slug}", delete_plugin, methods=["DELETE"]),
@@ -367,4 +420,5 @@ __all__ = [
     "plugin_logs",
     "plugin_routes",
     "reload_plugin",
+    "set_plugin_multiplex",
 ]

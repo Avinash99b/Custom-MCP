@@ -1,0 +1,11 @@
+{
+  "name": "northflank",
+  "display_name": "Northflank",
+  "description": "Manage Northflank projects, services, deployments, builds, jobs, secret groups, registries, plans, nodes and domains.",
+  "version": "1.0.0",
+  "entry": "plugin:NorthflankPlugin",
+  "auth_modes": ["api_key"],
+  "min_core_version": "0.1.0",
+  "author": "Custom MCP",
+  "homepage": "https://northflank.com"
+}

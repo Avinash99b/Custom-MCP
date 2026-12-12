@@ -1,0 +1,11 @@
+{
+  "name": "stripe",
+  "display_name": "Stripe",
+  "description": "Stripe connector: balance, customers, payment intents, charges, refunds, invoices, subscriptions, products, prices, events and payment links with a secret or restricted key.",
+  "version": "1.0.0",
+  "entry": "plugin:StripePlugin",
+  "auth_modes": ["api_key"],
+  "min_core_version": "0.1.0",
+  "author": "Custom MCP",
+  "homepage": "https://stripe.com/docs/api"
+}

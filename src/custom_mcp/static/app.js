@@ -517,6 +517,16 @@
     byId("detail-title").textContent = title;
     byId("detail-slug").textContent = detail.slug || "";
     renderDetailFacts(detail);
+    var multiplex = byId("detail-multiplex");
+    if (multiplex) {
+      multiplex.checked = detail.multiplex_enabled !== false;
+      multiplex.disabled = false;
+    }
+    var multiplexError = byId("detail-multiplex-error");
+    if (multiplexError) {
+      multiplexError.textContent = "";
+      multiplexError.hidden = true;
+    }
     renderManifest(detail.manifest);
     renderUrl("detail-endpoint", detail.endpoint_url || detail.endpoint);
     renderUrl("detail-callback", detail.callback_url);
@@ -543,6 +553,16 @@
     byId("detail-last-error").textContent = "None";
     byId("detail-installed").textContent = "Loading";
     byId("detail-last-ping").textContent = "Loading";
+    var multiplex = byId("detail-multiplex");
+    if (multiplex) {
+      multiplex.checked = true;
+      multiplex.disabled = true;
+    }
+    var multiplexError = byId("detail-multiplex-error");
+    if (multiplexError) {
+      multiplexError.textContent = "";
+      multiplexError.hidden = true;
+    }
     var manifest = byId("detail-manifest");
     clear(manifest);
     append(manifest, el("dd", { class: "muted", text: "Loading manifest…" }));
@@ -687,6 +707,86 @@
     } catch (err) {
       reportActionError(err);
     }
+  }
+
+  async function doToggleMultiplex(event) {
+    var checkbox = event && event.target;
+    if (!checkbox) {
+      return;
+    }
+    var slug = currentSlug;
+    // Only act on the dialog that is still bound to the current route; a stale
+    // dialog completing after navigation must not POST for another plugin.
+    if (!slug || routeSlug() !== slug || !lastDetail || lastDetail.slug !== slug) {
+      checkbox.checked = !checkbox.checked;
+      return;
+    }
+    var desired = !!checkbox.checked;
+    var previous = !desired;
+    var errorNode = byId("detail-multiplex-error");
+    if (errorNode) {
+      errorNode.textContent = "";
+      errorNode.hidden = true;
+    }
+    checkbox.disabled = true;
+    var saved = false;
+    try {
+      await apiFetch("/api/plugins/" + encodeURIComponent(slug) + "/multiplex", {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({ enabled: desired }),
+      });
+      saved = true;
+    } catch (err) {
+      // Roll back only when the write itself failed; a later refresh failure
+      // must not show the old value for a setting the server already saved.
+      if (routeSlug() === slug && currentSlug === slug) {
+        checkbox.checked = previous;
+        var message =
+          err && err.message
+            ? err.message
+            : "Could not update the multiplexer setting.";
+        if (errorNode) {
+          errorNode.textContent = message;
+          errorNode.hidden = false;
+        }
+        showToast(message, true);
+      }
+    } finally {
+      if (routeSlug() === slug && currentSlug === slug) {
+        var node = byId("detail-multiplex");
+        if (node) {
+          node.disabled = false;
+        }
+        if (saved && lastDetail && lastDetail.slug === slug) {
+          lastDetail.multiplex_enabled = desired;
+        }
+      }
+    }
+    if (!saved || routeSlug() !== slug || currentSlug !== slug) {
+      return;
+    }
+    try {
+      await refreshDetail(slug);
+      await loadSummaries();
+    } catch (err) {
+      showToast(
+        err && err.message
+          ? err.message
+          : "Saved, but the view could not refresh.",
+        true
+      );
+    }
+    if (routeSlug() !== slug || currentSlug !== slug) {
+      return;
+    }
+    showToast(
+      (desired ? "Included " : "Excluded ") +
+        slug +
+        (desired
+          ? " in the multiplexed /mcp endpoint."
+          : " from the multiplexed /mcp endpoint.")
+    );
   }
 
   async function doRemove() {
@@ -1204,6 +1304,7 @@
       copyText(byId("detail-callback").textContent);
     });
     byId("detail-refresh-logs").addEventListener("click", refreshLogs);
+    byId("detail-multiplex").addEventListener("change", doToggleMultiplex);
     byId("detail-connect").addEventListener("click", openConnectDialog);
     byId("detail-disconnect").addEventListener("click", doDisconnect);
     byId("detail-reload").addEventListener("click", doReload);

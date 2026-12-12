@@ -1,0 +1,11 @@
+{
+  "name": "sentry",
+  "display_name": "Sentry",
+  "description": "Sentry connector: organizations, projects, teams, members, issues, events, releases, project keys/DSNs, alert rules, cron monitors and repositories, using a Sentry auth token over the API v0.",
+  "version": "1.0.0",
+  "entry": "plugin:SentryPlugin",
+  "auth_modes": ["api_key"],
+  "min_core_version": "0.1.0",
+  "author": "Custom MCP",
+  "homepage": "https://docs.sentry.io/api/"
+}

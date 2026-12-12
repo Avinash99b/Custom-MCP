@@ -290,7 +290,7 @@ async def test_unknown_and_invalid_slugs_return_json_404() -> None:
     app = _app(router)
     transport = httpx.ASGITransport(app=app)
     async with httpx.AsyncClient(transport=transport, base_url=BASE_URL) as client:
-        for path in ["/mcp/nope/", "/mcp/nope", "/mcp/", "/mcp/Not_Valid/", "/mcp/"]:
+        for path in ["/mcp/nope/", "/mcp/nope", "/mcp/Not_Valid/"]:
             response = await client.post(path)
             assert response.status_code == 404
             assert response.json()["error"]["code"] == "not_found"

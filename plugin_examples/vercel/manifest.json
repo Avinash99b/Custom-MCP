@@ -1,0 +1,11 @@
+{
+  "name": "vercel",
+  "display_name": "Vercel",
+  "description": "Vercel connector: projects, deployments, deployment events, environment variables, domains and aliases using a personal access token.",
+  "version": "1.0.0",
+  "entry": "plugin:VercelPlugin",
+  "auth_modes": ["api_key"],
+  "min_core_version": "0.1.0",
+  "author": "Custom MCP",
+  "homepage": "https://vercel.com/docs/rest-api"
+}

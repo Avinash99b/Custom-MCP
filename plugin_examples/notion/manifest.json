@@ -1,0 +1,11 @@
+{
+  "name": "notion",
+  "display_name": "Notion",
+  "description": "Notion connector: search, pages, blocks, databases, database entries, comments and users with an internal integration token.",
+  "version": "1.0.0",
+  "entry": "plugin:NotionPlugin",
+  "auth_modes": ["api_key"],
+  "min_core_version": "0.1.0",
+  "author": "Custom MCP",
+  "homepage": "https://developers.notion.com/reference/intro"
+}

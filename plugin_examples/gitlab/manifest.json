@@ -1,0 +1,11 @@
+{
+  "name": "gitlab",
+  "display_name": "GitLab",
+  "description": "GitLab connector: projects, members, issues, merge requests, branches, pipelines, repository files and search with a personal, project or group access token.",
+  "version": "1.0.0",
+  "entry": "plugin:GitLabPlugin",
+  "auth_modes": ["api_key"],
+  "min_core_version": "0.1.0",
+  "author": "Custom MCP",
+  "homepage": "https://docs.gitlab.com/ee/api/rest/"
+}

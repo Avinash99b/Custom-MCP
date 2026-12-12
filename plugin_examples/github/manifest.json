@@ -1,0 +1,11 @@
+{
+  "name": "github",
+  "display_name": "GitHub",
+  "description": "GitHub connector: repositories, issues, pull requests, branches, file contents, commits, search, Actions workflow runs/dispatches, releases and notifications with a personal access token.",
+  "version": "1.0.0",
+  "entry": "plugin:GitHubPlugin",
+  "auth_modes": ["api_key"],
+  "min_core_version": "0.1.0",
+  "author": "Custom MCP",
+  "homepage": "https://docs.github.com/en/rest"
+}

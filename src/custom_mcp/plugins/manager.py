@@ -104,6 +104,9 @@ _EMPTY_META: dict[str, Any] = {
     "transient_error_count": 0,
     "last_ping_at": None,
     "last_error": None,
+    # Whether this plugin's tools are advertised through the root multiplexed
+    # ``/mcp`` channel. Direct ``/mcp/{slug}/`` access is unaffected by this.
+    "multiplex_enabled": True,
 }
 
 
@@ -1743,6 +1746,44 @@ class PluginManager:
         """Set the persisted selected auth mode (used by backup restore)."""
         await self._set_auth_mode(slug, mode)
 
+    async def multiplex_enabled(self, slug: str) -> bool:
+        """Whether ``slug``'s tools are included in the root multiplexed channel.
+
+        ``True`` for a known slug unless the stored flag is exactly ``False``;
+        ``False`` for an unknown or invalid slug. The router calls this per
+        request, so a change takes effect without remounting anything.
+        """
+        if not is_valid_slug(slug) or slug not in self._records:
+            return False
+        meta = await self._read_meta(slug)
+        return meta.get("multiplex_enabled") is not False
+
+    async def set_multiplex_enabled(
+        self, slug: str, enabled: bool
+    ) -> dict[str, Any] | None:
+        """Persist the multiplex opt-out flag and return the fresh detail.
+
+        ``enabled`` must be a real ``bool`` (an ``int`` is rejected) so a typo
+        cannot silently toggle or coerce the stored value. An unknown or invalid
+        slug returns ``None``. The read-merge-write runs under the slug's stable
+        lifecycle lock so it cannot race an install/replace/reload.
+        """
+        if not isinstance(enabled, bool):
+            raise ValueError("enabled must be a boolean")
+        if not is_valid_slug(slug):
+            return None
+        lock = await self._lock_for(slug)
+        async with lock:
+            if slug not in self._records:
+                return None
+            meta = await self._read_meta(slug)
+            meta["multiplex_enabled"] = enabled
+            await self._redis.set(
+                self._meta_key(slug),
+                json.dumps(meta, separators=(",", ":"), sort_keys=True),
+            )
+            return await self.detail(slug)
+
     async def current_secret_strings(self, slug: str) -> tuple[str, ...]:
         """Return the slug's current secret strings (best effort; empty on error)."""
         if self._logs is None:
@@ -2786,6 +2827,7 @@ class PluginManager:
             "status": meta.get("status") or "not_connected",
             "auth_methods": self._auth_modes(record),
             "auth_mode": meta.get("auth_mode"),
+            "multiplex_enabled": meta.get("multiplex_enabled") is not False,
             "tools": [dict(tool) for tool in record.tools],
             "secret_names": await self._secret_names(slug),
             "callback_url": self._callback_url(slug),
@@ -2812,6 +2854,7 @@ class PluginManager:
             "auth_methods": self._auth_modes(record),
             "auth_modes": self._auth_modes(record),
             "auth_mode": meta.get("auth_mode"),
+            "multiplex_enabled": meta.get("multiplex_enabled") is not False,
             "status": meta.get("status") or "not_connected",
             "load_state": record.load_state,
             "load_error": await self._redact(record.slug, record.load_error),
@@ -2888,6 +2931,7 @@ class PluginManager:
         transient_count = source.get("transient_error_count")
         last_ping_at = source.get("last_ping_at")
         last_error = source.get("last_error")
+        multiplex_enabled = source.get("multiplex_enabled")
         return {
             "version": manifest.version,
             "installed_at": (
@@ -2910,6 +2954,13 @@ class PluginManager:
             ),
             "last_ping_at": last_ping_at if isinstance(last_ping_at, str) else None,
             "last_error": last_error if isinstance(last_error, str) else None,
+            # Preserve an explicit bool across install/replace/reload/restart;
+            # anything else falls back to the default (include).
+            "multiplex_enabled": (
+                multiplex_enabled
+                if isinstance(multiplex_enabled, bool)
+                else True
+            ),
         }
 
     async def _secret_names(self, slug: str) -> list[str]:

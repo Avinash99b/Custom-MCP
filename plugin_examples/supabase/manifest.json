@@ -1,0 +1,11 @@
+{
+  "name": "supabase",
+  "display_name": "Supabase",
+  "description": "Supabase Management API connector (api_key): organizations, projects, API keys, project secrets, edge functions, database backups, auth config, members, branches, health and addons. Secret values and API key values are never returned.",
+  "version": "1.0.0",
+  "entry": "plugin:SupabasePlugin",
+  "auth_modes": ["api_key"],
+  "min_core_version": "0.1.0",
+  "author": "Custom MCP",
+  "homepage": "https://supabase.com"
+}

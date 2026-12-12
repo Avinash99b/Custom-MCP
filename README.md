@@ -25,6 +25,11 @@ dashboard (Phase 5) and portable backup/restore with the dashboard settings area
   removes only that plugin's code/state/logs.
 - Each loaded plugin is exposed as a stateless streamable-HTTP MCP server at
   `/mcp/{slug}/` (both trailing-slash forms) using the owner bearer token.
+- A root **multiplexer** MCP server at `/mcp` (and `/mcp/`) exposes two meta-tools:
+  `search_tool` (loose, paginated discovery across every plugin's tools) and
+  `call_tool` (dispatch by qualified `<slug>.<tool>` name). Each plugin can be
+  opted out of the multiplexed channel without affecting its own endpoint; see
+  [MCP multiplexer](ARCHITECTURE.md#mcp-multiplexer).
 - `GET /api/backup` streams a portable backup ZIP (optionally filtered with
   `?plugins=a,b`) and `POST /api/restore` imports one (multipart `file`,
   `mode=skip|replace`, optional `slugs=a,b`); see
@@ -250,7 +255,24 @@ examples live in `plugin_examples/`:
 - [`gmail`](plugin_examples/gmail/README.md) — auth mode `oauth`, a real Google
   Gmail connector: `list_labels`/`list_messages`/`get_message` plus
   `create_draft` and a **DESTRUCTIVE** `send_message` (scopes `gmail.readonly` +
-  `gmail.compose`).
+  `gmail.compose`);
+- [`newrelic`](plugin_examples/newrelic/README.md) — `api_key`, NRQL/NerdGraph
+  plus REST v2 across alerts, APM, dashboards, synthetics and more;
+- `api_key` connectors (one token each): [`github`](plugin_examples/github/README.md)
+  (repos, issues, PRs, Actions), [`render`](plugin_examples/render/README.md)
+  (services, deploys, env, logs), [`notion`](plugin_examples/notion/README.md)
+  (pages, databases, blocks, comments),
+  [`slack`](plugin_examples/slack/README.md) (messages, channels, users, files),
+  [`linear`](plugin_examples/linear/README.md) (issues, projects, teams, labels),
+  [`stripe`](plugin_examples/stripe/README.md) (customers, payments, invoices,
+  subscriptions, refunds), [`supabase`](plugin_examples/supabase/README.md)
+  (projects, API keys, secrets, functions, backups),
+  [`vercel`](plugin_examples/vercel/README.md) (projects, deployments, env,
+  domains), [`sentry`](plugin_examples/sentry/README.md) (orgs, projects, issues,
+  releases, alerts), [`gitlab`](plugin_examples/gitlab/README.md) (projects,
+  issues, MRs, pipelines, files) and
+  [`northflank`](plugin_examples/northflank/README.md) (projects, services,
+  deployments, builds, jobs, secrets).
 
 The exact SDK signatures are in [SDK_CONTRACT.md](SDK_CONTRACT.md).
 

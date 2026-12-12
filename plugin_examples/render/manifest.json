@@ -1,0 +1,11 @@
+{
+  "name": "render",
+  "display_name": "Render",
+  "description": "Render connector: services, deploys, rollbacks, environment variables, logs, Postgres, custom domains, disks, events, owners and projects using a Render API key.",
+  "version": "1.0.0",
+  "entry": "plugin:RenderPlugin",
+  "auth_modes": ["api_key"],
+  "min_core_version": "0.1.0",
+  "author": "Custom MCP",
+  "homepage": "https://api-docs.render.com/"
+}

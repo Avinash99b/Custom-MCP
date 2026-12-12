@@ -10,6 +10,12 @@ plugin instance directly.
 from __future__ import annotations
 
 from custom_mcp.mcp.adapter import build_plugin_app
+from custom_mcp.mcp.multiplexer import CatalogEntry, build_multiplexer_app
 from custom_mcp.mcp.router import MCPRouter
 
-__all__ = ["MCPRouter", "build_plugin_app"]
+__all__ = [
+    "CatalogEntry",
+    "MCPRouter",
+    "build_multiplexer_app",
+    "build_plugin_app",
+]

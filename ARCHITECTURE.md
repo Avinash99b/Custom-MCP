@@ -57,7 +57,8 @@ Redis JSON string namespaces:
 
 - `plugin:{slug}:data:{key}` and `plugin:{slug}:secret:{key}` (optional TTL).
 - `core:plugin:{slug}:meta`: version, installed_at, selected auth_mode or null,
-  status, fail_count, transient_error_count, last_ping_at, last_error.
+  status, fail_count, transient_error_count, last_ping_at, last_error,
+  multiplex_enabled (bool, default true).
 - `core:plugins` installed slug set.
 - `core:logs:{slug}` newest-first list, LPUSH/LTRIM capped at 200.
 - `core:oauth_state:{state}` slug/created_at JSON, EX600, GETDEL single-use.
@@ -186,3 +187,44 @@ required outside local use. CI full pytest/fake and isolated real Redis tests,
 ruff and type checks. Startup validates settings/Redis, cleans scratch, reextracts,
 loads/mounts/reconnects, starts scheduler. Shutdown stops scheduler, shuts plugins,
 closes mounted lifespans then Redis.
+
+## MCP multiplexer
+
+A root multiplexer is served at `/mcp` (and `/mcp/`) alongside the per-slug
+endpoints. It exposes exactly two MCP tools to an agent:
+
+- `search_tool({query, page=1, page_size=10})`: loose, case-insensitive search
+  (token/prefix/substring on tool name, plugin slug, description and parameter
+  names, plus a difflib fuzzy ratio) across every mounted plugin runtime, with
+  pagination metadata (`total`, `total_pages`, `has_more`) and each hit's exact
+  `input_schema` and `required` list. An empty query lists all tools.
+- `call_tool({tool, arguments={}})`: resolves a qualified `<slug>.<tool>` name or
+  a bare name that is unique across mounted plugins, validates `arguments` with
+  `jsonschema.Draft202012Validator` against that tool's schema, then dispatches
+  through the plugin host. Failures use the adapter's `[code] message[
+  (retryable)]` shape; plugin-derived failure text is redacted against the target
+  slug's current secrets, failing closed to the generic message.
+
+The catalog is read live from the router's mount table on every request, so a
+search or call always sees the current mounts with no rebuild when plugins
+change. The multiplexer app is built lazily on first request and its FastMCP
+lifespan is owned by a dedicated task with the same readiness/drain/retire
+discipline as a per-slug generation; a readiness failure returns a safe 503 and
+a later request retries. `shutdown` retires it too. Routing treats an empty first
+path segment (`/mcp`, `/mcp/`, `/mcp//`) as the multiplexer; other unknown or
+invalid slugs keep the JSON 404.
+
+**Per-plugin opt-out.** Each plugin's tools can be hidden from the multiplexed
+channel while its own `/mcp/{slug}/` endpoint keeps working unchanged. The flag
+is stored as `multiplex_enabled` in `core:plugin:{slug}:meta` (default true,
+preserved across install/replace/reload/restart). Toggle it with
+`POST`/`PUT /api/plugins/{slug}/multiplex` body `{"enabled": <bool>}` (bounded
+JSON; 404 `not_found` for an unknown/invalid slug, 422 `invalid_request` for a
+missing/non-bool/malformed body), which returns the updated detail JSON. The
+dashboard detail dialog exposes the same control. When the flag is false the
+plugin is excluded from both `search_tool` and `call_tool`; a call for one of its
+tools behaves exactly like an unknown tool
+(`[not_found] No tool named '...' is available.`) and never discloses that the
+plugin exists. The router consults an injected async provider wired to
+`PluginManager.multiplex_enabled`; a provider failure is logged (slug only) and
+treated as enabled so a Redis blip cannot break search.

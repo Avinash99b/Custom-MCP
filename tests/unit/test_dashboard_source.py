@@ -59,6 +59,8 @@ REQUIRED_IDS = (
     "detail-copy-endpoint",
     "detail-callback",
     "detail-copy-callback",
+    "detail-multiplex",
+    "detail-multiplex-error",
     "detail-tools",
     "detail-secrets",
     "detail-warnings",

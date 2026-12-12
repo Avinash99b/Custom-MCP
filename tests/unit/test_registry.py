@@ -92,6 +92,7 @@ async def test_install_stores_original_bytes_extracts_and_registers(
         "transient_error_count": 0,
         "last_ping_at": None,
         "last_error": None,
+        "multiplex_enabled": True,
     }
     assert isinstance(meta["installed_at"], str) and meta["installed_at"]
     assert "demo" in await redis_async.smembers("core:plugins")

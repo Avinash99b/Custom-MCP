@@ -549,4 +549,125 @@ async def test_startup_shows_invalid_packages_as_load_failed(
         assert rows[0]["load_error"]
 
 
+# --- multiplex toggle -------------------------------------------------------
+
+
+async def test_multiplex_defaults_true_and_toggles(
+    plugin_client: httpx.AsyncClient, redis_async: AsyncRedis
+) -> None:
+    assert (await _import(plugin_client, build_plugin_zip())).status_code == 201
+
+    detail = (await plugin_client.get("/api/plugins/demo", headers=AUTH)).json()
+    assert detail["multiplex_enabled"] is True
+    rows = (await plugin_client.get("/api/plugins", headers=AUTH)).json()["plugins"]
+    assert rows[0]["multiplex_enabled"] is True
+
+    response = await plugin_client.post(
+        "/api/plugins/demo/multiplex", json={"enabled": False}, headers=AUTH
+    )
+    assert response.status_code == 200
+    assert response.headers["cache-control"] == "no-store"
+    assert response.json()["multiplex_enabled"] is False
+    meta = json.loads(await redis_async.get(META_KEY) or "{}")
+    assert meta["multiplex_enabled"] is False
+    detail = (await plugin_client.get("/api/plugins/demo", headers=AUTH)).json()
+    assert detail["multiplex_enabled"] is False
+    rows = (await plugin_client.get("/api/plugins", headers=AUTH)).json()["plugins"]
+    assert rows[0]["multiplex_enabled"] is False
+
+    restored = await plugin_client.put(
+        "/api/plugins/demo/multiplex", json={"enabled": True}, headers=AUTH
+    )
+    assert restored.status_code == 200
+    assert restored.json()["multiplex_enabled"] is True
+
+
+async def test_multiplex_flag_survives_replace_and_reload(
+    plugin_client: httpx.AsyncClient,
+) -> None:
+    assert (await _import(plugin_client, build_plugin_zip(version="1.0.0"))).status_code == 201
+    assert (
+        await plugin_client.post(
+            "/api/plugins/demo/multiplex", json={"enabled": False}, headers=AUTH
+        )
+    ).status_code == 200
+
+    replacement = build_plugin_zip(version="2.0.0")
+    replaced = await _import(plugin_client, replacement, mode="replace")
+    assert replaced.status_code == 201
+    assert replaced.json()["multiplex_enabled"] is False
+
+    reloaded = await plugin_client.post("/api/plugins/demo/reload", headers=AUTH)
+    assert reloaded.status_code == 200
+    assert reloaded.json()["multiplex_enabled"] is False
+
+
+async def test_multiplex_rejects_missing_or_non_bool_enabled(
+    plugin_client: httpx.AsyncClient,
+) -> None:
+    assert (await _import(plugin_client, build_plugin_zip())).status_code == 201
+    for body in ({}, {"enabled": 1}, {"enabled": "true"}, {"enabled": None}):
+        response = await plugin_client.post(
+            "/api/plugins/demo/multiplex", json=body, headers=AUTH
+        )
+        assert response.status_code == 422
+        assert response.json()["error"]["code"] == "invalid_request"
+
+    malformed = await plugin_client.post(
+        "/api/plugins/demo/multiplex",
+        content=b"{not json",
+        headers={**AUTH, "Content-Type": "application/json"},
+    )
+    assert malformed.status_code == 422
+    assert malformed.json()["error"]["code"] == "invalid_request"
+
+    not_object = await plugin_client.post(
+        "/api/plugins/demo/multiplex", json=[], headers=AUTH
+    )
+    assert not_object.status_code == 422
+    assert not_object.json()["error"]["code"] == "invalid_request"
+
+
+async def test_multiplex_unknown_slug_is_404(plugin_client: httpx.AsyncClient) -> None:
+    response = await plugin_client.post(
+        "/api/plugins/missing/multiplex", json={"enabled": False}, headers=AUTH
+    )
+    assert response.status_code == 404
+    assert response.json()["error"]["code"] == "not_found"
+
+
+def test_build_meta_preserves_only_a_real_bool() -> None:
+    from custom_mcp.plugins.manager import PluginManager
+    from custom_mcp.plugins.manifest import Manifest
+    from mcp_plugin_sdk import AuthMode
+
+    manifest = Manifest(
+        name="demo",
+        version="1.0.0",
+        entry="plugin:Plugin",
+        auth_modes=(AuthMode.NONE,),
+        display_name="demo",
+        description="",
+    )
+    assert (
+        PluginManager._build_meta(manifest, {"multiplex_enabled": False})[
+            "multiplex_enabled"
+        ]
+        is False
+    )
+    assert (
+        PluginManager._build_meta(manifest, {"multiplex_enabled": True})[
+            "multiplex_enabled"
+        ]
+        is True
+    )
+    assert (
+        PluginManager._build_meta(manifest, {"multiplex_enabled": "no"})[
+            "multiplex_enabled"
+        ]
+        is True
+    )
+    assert PluginManager._build_meta(manifest, {})["multiplex_enabled"] is True
+
+
 __all__ = ["plugin_client"]

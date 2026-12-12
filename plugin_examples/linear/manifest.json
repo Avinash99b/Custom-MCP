@@ -1,0 +1,11 @@
+{
+  "name": "linear",
+  "display_name": "Linear",
+  "description": "Linear connector: teams, users, issues, comments, projects, cycles, workflow states, labels, relations and issue search over the Linear GraphQL API with a personal API key.",
+  "version": "1.0.0",
+  "entry": "plugin:LinearPlugin",
+  "auth_modes": ["api_key"],
+  "min_core_version": "0.1.0",
+  "author": "Custom MCP",
+  "homepage": "https://developers.linear.app/docs/graphql/working-with-the-graphql-api"
+}

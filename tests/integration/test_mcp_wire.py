@@ -197,7 +197,7 @@ async def test_mcp_requires_bearer_and_rejects_cookie_only(
 async def test_unknown_and_invalid_slugs_are_json_404(
     life_client: httpx.AsyncClient,
 ) -> None:
-    for path in ["/mcp/nope/", "/mcp/nope", "/mcp/Not_Valid/", "/mcp/"]:
+    for path in ["/mcp/nope/", "/mcp/nope", "/mcp/Not_Valid/"]:
         response = await life_client.post(path, headers=AUTH)
         assert response.status_code == 404
         assert response.json() == {
@@ -744,3 +744,64 @@ async def test_upstream_error_code_is_redacted_too(
     text = _text(result)
     assert "phase3-code-dummy-api-credential" not in text
     assert "***" in text
+
+
+# --- root multiplexer over the assembled app --------------------------------
+
+
+@asynccontextmanager
+async def _root_session(app: Starlette) -> AsyncIterator[ClientSession]:
+    transport = httpx.ASGITransport(app=app)
+    async with streamablehttp_client(
+        f"{TEST_BASE_URL}/mcp/", headers=AUTH, httpx_client_factory=_client_factory(transport)
+    ) as (read, write, _), ClientSession(read, write) as session:
+        yield session
+
+
+async def test_multiplexer_end_to_end_and_toggle(
+    app: Starlette, life_client: httpx.AsyncClient
+) -> None:
+    assert (await _import(life_client, build_hello_zip())).status_code == 201
+
+    async with _root_session(app) as session:
+        await session.initialize()
+        assert {t.name for t in (await session.list_tools()).tools} == {
+            "search_tool",
+            "call_tool",
+        }
+        found = await session.call_tool("search_tool", {"query": "echo"})
+        called = await session.call_tool(
+            "call_tool", {"tool": "hello.echo", "arguments": {"text": "hi"}}
+        )
+
+    assert found.structuredContent is not None
+    names = {hit["name"] for hit in found.structuredContent["tools"]}
+    assert "hello.echo" in names
+    assert called.isError is False
+    assert called.structuredContent == {"text": "hi"}
+
+    off = await life_client.post(
+        "/api/plugins/hello/multiplex", json={"enabled": False}, headers=AUTH
+    )
+    assert off.status_code == 200
+    assert off.json()["multiplex_enabled"] is False
+
+    async with _root_session(app) as session:
+        await session.initialize()
+        hidden_search = await session.call_tool("search_tool", {"query": "echo"})
+        hidden_call = await session.call_tool("call_tool", {"tool": "hello.echo"})
+
+    assert hidden_search.structuredContent is not None
+    assert all(
+        hit["name"] != "hello.echo"
+        for hit in hidden_search.structuredContent["tools"]
+    )
+    assert hidden_call.isError is True
+    assert "No tool named 'hello.echo' is available." in _text(hidden_call)
+
+    # The plugin's own endpoint is unaffected by the opt-out.
+    async with _wire_session(app, "hello", headers=AUTH) as session:
+        await session.initialize()
+        direct = await session.call_tool("echo", {"text": "hi"})
+    assert direct.isError is False
+    assert direct.structuredContent == {"text": "hi"}
