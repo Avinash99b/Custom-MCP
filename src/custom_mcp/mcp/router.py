@@ -75,6 +75,8 @@ from custom_mcp.mcp.adapter import (
     build_plugin_app,
 )
 from custom_mcp.mcp.multiplexer import CatalogEntry, build_multiplexer_app
+from custom_mcp.mcp.results import ResultStore
+from custom_mcp.mcp.scripting import ScriptLimits
 from custom_mcp.plugins.host import PluginHost
 from custom_mcp.plugins.manager import is_valid_slug
 from custom_mcp.plugins.runtime import PluginRuntime
@@ -174,6 +176,8 @@ class MCPRouter:
         secret_strings: SlugSecrets | None = None,
         redact: SlugRedact | None = None,
         multiplex_enabled: Callable[[str], Awaitable[bool]] | None = None,
+        results: ResultStore | None = None,
+        script_limits: ScriptLimits | None = None,
     ) -> None:
         if drain_timeout <= 0:
             raise ValueError("drain_timeout must be positive")
@@ -188,6 +192,8 @@ class MCPRouter:
         #: Per-slug toggle controlling inclusion in the root multiplexer. ``None``
         #: means every mounted plugin is included (unit-test default).
         self._multiplex_enabled = multiplex_enabled
+        self._results = results
+        self._script_limits = script_limits
         self._apps: dict[str, _Mounted] = {}
         self._lock = asyncio.Lock()
         # The root multiplexer is built lazily on first request (its FastMCP
@@ -356,6 +362,8 @@ class MCPRouter:
                 secrets_for=self._secret_strings,
                 redact=self._redact,
                 enabled=self._multiplex_enabled,
+                results=self._results,
+                limits=self._script_limits,
             )
             multiplexer = _Multiplexer(app=app)
             multiplexer.task = asyncio.create_task(

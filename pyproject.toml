@@ -18,6 +18,7 @@ dependencies = [
     "jsonschema>=4.20",
     "python-multipart>=0.0.9",
     "uvicorn>=0.30",
+    "quickjs-ng==0.18.0.2",
 ]
 
 [project.scripts]
@@ -63,7 +64,7 @@ warn_unused_ignores = true
 files = ["src", "tests"]
 
 [[tool.mypy.overrides]]
-module = ["fakeredis.*"]
+module = ["fakeredis.*", "quickjs.*"]
 ignore_missing_imports = true
 
 [[tool.mypy.overrides]]

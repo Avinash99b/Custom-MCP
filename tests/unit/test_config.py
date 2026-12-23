@@ -27,6 +27,13 @@ def test_valid_settings_from_env() -> None:
     assert settings.MAX_BACKUP_MB == 200
     assert settings.SESSION_TTL_HOURS == 168
     assert settings.LOG_LEVEL == "INFO"
+    assert settings.SCRIPT_TIMEOUT_SECONDS == 60
+    assert settings.SCRIPT_CPU_SECONDS == 5
+    assert settings.SCRIPT_MEMORY_MB == 64
+    assert settings.SCRIPT_MAX_CALLS == 100
+    assert settings.SCRIPT_MAX_CONCURRENT == 4
+    assert settings.RESULT_TTL_SECONDS == 3600
+    assert settings.RESULT_MAX_KB == 1024
 
 
 def test_missing_secret_fails() -> None:

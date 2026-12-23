@@ -1,39 +1,21 @@
-"""Root MCP multiplexer: two meta-tools over every mounted plugin runtime.
+"""Root MCP multiplexer: meta-tools over every mounted plugin runtime.
 
 The per-slug router (``/mcp/{slug}``) exposes one plugin's cached tools directly.
 This module builds a second FastMCP app, served at ``/mcp`` itself, that lets an
-agent discover and invoke tools across *all* currently mounted plugins through
-exactly two tools:
+agent discover, invoke and chain tools across *all* currently mounted plugins:
 
 * ``search_tool`` -- loose, paginated search over every tool of every mounted
-  runtime. The catalog is a zero-arg callable, so a search or call always observes
-  the live mount table without rebuilding the app when a plugin is added, removed
-  or swapped.
+  runtime.
 * ``call_tool`` -- resolve a qualified (``<slug>.<tool>``) or uniquely bare tool
-  name, validate the supplied arguments against that tool's raw ``input_schema``
-  and dispatch through :class:`PluginHost` exactly like the per-slug adapter.
+  name, expand ``$ref`` result handles, validate arguments and dispatch through
+  :class:`PluginHost`.  ``save: true`` stores the result and returns a handle.
+* ``run_script`` -- run JavaScript (QuickJS) that chains tools with loops,
+  conditions and ``Promise.all`` and can store/retrieve values server-side.
 
-Wire contract
--------------
-Both tools are ordinary FastMCP tools (a :class:`fastmcp.tools.tool.Tool`
-subclass whose ``run`` is async) so failures are raised as
-:class:`fastmcp.exceptions.ToolError` and surface as ``CallToolResult(isError=True,
-content=[TextContent(text=<safe message>)])``. Successful calls return
-``ToolResult(content=json.dumps(payload), structured_content=payload)``.
-
-Failure text uses the same ``[<code>] <message>[ (retryable)]`` shape as the
-per-slug adapter. Argument failures report only the JSON path and failing keyword,
-never the argument value.
-
-Credential safety
------------------
-Only host-sanitized failure text (``PluginCallError.safe_message``) is used, and
-every plugin-derived failure is redacted against the target slug's current secrets
-(captured through the injected ``secrets_for(slug)`` provider and scrubbed with the
-injected ``redact(text, secrets)`` callable). A capture or redaction failure fails
-closed to the generic internal message, mirroring
-:meth:`custom_mcp.mcp.adapter._PluginTool._redact_failure`. Search results carry
-only cached tool metadata (name/description/schema), never secret values.
+The catalog is read live from the router's mount table on every request, so a
+search, call or script always sees current mounts.  Every plugin tool invocation
+goes through one shared :func:`dispatch` implementation (schema validation,
+connection check, generation accounting, timeouts and secret redaction).
 """
 
 from __future__ import annotations
@@ -63,6 +45,19 @@ from custom_mcp.mcp.adapter import (
     _failure_text,
     _first_argument_error,
 )
+from custom_mcp.mcp.results import (
+    InvalidReference,
+    ResultError,
+    ResultStore,
+    preview_value,
+    resolve_refs,
+)
+from custom_mcp.mcp.scripting import (
+    DispatchError,
+    ScriptEngine,
+    ScriptFailure,
+    ScriptLimits,
+)
 from custom_mcp.plugins.host import PluginCallError, PluginHost
 from custom_mcp.plugins.runtime import PluginRuntime
 from mcp_plugin_sdk import Status, Tool
@@ -78,7 +73,6 @@ _INTERNAL_MESSAGE = "Plugin tool execution failed."
 
 _DEFAULT_PAGE_SIZE = 10
 _MAX_PAGE_SIZE = 50
-#: Minimum difflib ratio for a fuzzy hit to count as a match.
 _FUZZY_CUTOFF = 0.6
 
 SEARCH_SCHEMA: dict[str, Any] = {
@@ -119,12 +113,65 @@ CALL_SCHEMA: dict[str, Any] = {
         "arguments": {
             "type": "object",
             "default": {},
-            "description": "Arguments validated against the target tool's schema.",
+            "description": (
+                "Arguments validated against the target tool's schema. Any value "
+                "shaped {\"$ref\": \"res_...path\"} is replaced by the stored value "
+                "before validation."
+            ),
+        },
+        "save": {
+            "type": "boolean",
+            "default": False,
+            "description": (
+                "When true, store the result and return {result_id, preview} "
+                "instead of the result itself."
+            ),
         },
     },
     "required": ["tool"],
     "additionalProperties": False,
 }
+
+RUN_SCRIPT_SCHEMA: dict[str, Any] = {
+    "type": "object",
+    "properties": {
+        "script": {
+            "type": "string",
+            "description": "JavaScript async function body to execute.",
+        },
+        "save": {
+            "type": "boolean",
+            "default": False,
+            "description": (
+                "When true, store the returned value and return {result_id, "
+                "preview} instead of value."
+            ),
+        },
+    },
+    "required": ["script"],
+    "additionalProperties": False,
+}
+
+RUN_SCRIPT_DESCRIPTION = (
+    "Run JavaScript (QuickJS) that chains plugin tools with loops, conditions and "
+    "Promise.all. Use search_tool first to learn each tool's exact schema, and "
+    "return only the data you need (large outputs can be kept with saveResult).\n"
+    "JS API:\n"
+    "- await callTool(\"plugin.tool\", args) -> result object; on failure throws an "
+    "Error with code, message and retryable.\n"
+    "- await saveResult(value) -> 'res_...' id for later calls.\n"
+    "- await getResult(id) -> stored value; throws not_found if missing/expired.\n"
+    "- console.log(...) -> collected in the returned logs.\n"
+    "The script body may use top-level await and `return`.\n"
+    "Example:\n"
+    "const found = await callTool(\"github.search_issues\", {query: \"bug\"});\n"
+    "const ids = [];\n"
+    "for (const item of found.items) ids.push(item.id);\n"
+    "const details = await Promise.all(ids.slice(0, 3).map(id => "
+    "callTool(\"github.get_issue\", {id})));\n"
+    "console.log(\"checked\", details.length);\n"
+    "return details.map(d => ({id: d.id, title: d.title}));"
+)
 
 #: Captures a slug's current secret strings for one tool run.
 SecretsForSlug = Callable[[str], Awaitable[tuple[str, ...]]]
@@ -132,14 +179,7 @@ SecretsForSlug = Callable[[str], Awaitable[tuple[str, ...]]]
 
 @dataclass(frozen=True, slots=True)
 class CatalogEntry:
-    """One mounted plugin tool, paired with the runtime that owns it.
-
-    ``begin_call``/``end_call`` are optional hooks the router supplies so a
-    multiplexed invocation is counted against the *target slug's* generation,
-    exactly like a direct ``/mcp/{slug}`` POST. Without them a plugin hot swap
-    would retire/seal the old generation while a multiplexed call was still
-    running against it, losing writes the replacement snapshot should see.
-    """
+    """One mounted plugin tool, paired with the runtime that owns it."""
 
     slug: str
     tool: Tool
@@ -173,11 +213,7 @@ def _field_score(field: str, token: str) -> float:
         elif needle in word:
             score = max(score, 0.7)
     if score >= 0.8:
-        # A strong lexical hit already ranks this field; the quadratic fuzzy
-        # pass adds nothing but latency.
         return score
-    # Bound the fuzzy input: descriptions can be long and SequenceMatcher is
-    # O(n*m) on the (small) needle.
     ratio = difflib.SequenceMatcher(None, needle, text[:400]).ratio()
     if ratio >= _FUZZY_CUTOFF:
         score = max(score, ratio)
@@ -201,8 +237,6 @@ def _entry_score(entry: CatalogEntry, tokens: Sequence[str]) -> float:
         for field in fields:
             best = max(best, _field_score(field, token))
             if best >= 0.9:
-                # A near-exact hit for this token cannot be beaten enough to
-                # matter; skip the remaining fields.
                 break
         if best <= 0.0:
             return 0.0
@@ -259,11 +293,7 @@ def _search_payload(
 def _resolve_tool(
     catalog: Sequence[CatalogEntry], requested: str
 ) -> tuple[CatalogEntry | None, list[str]]:
-    """Resolve a qualified or bare tool name.
-
-    Returns ``(entry, [])`` on success, or ``(None, candidates)`` where
-    ``candidates`` is non-empty only for an ambiguous bare name.
-    """
+    """Resolve a qualified or bare tool name."""
     qualified = {(entry.slug, entry.tool.name): entry for entry in catalog}
     if "." in requested:
         slug, _, tool_name = requested.partition(".")
@@ -273,36 +303,23 @@ def _resolve_tool(
     if len(matches) == 1:
         return matches[0], []
     if len(matches) > 1:
-        return None, sorted(
-            f"{entry.slug}.{entry.tool.name}" for entry in matches
-        )
+        return None, sorted(f"{entry.slug}.{entry.tool.name}" for entry in matches)
     return None, []
 
 
-def _not_found_text(requested: str, candidates: Sequence[str]) -> str:
+def _not_found_message(requested: str, candidates: Sequence[str]) -> str:
     if candidates:
-        return _failure_text(
-            _NOT_FOUND,
-            f"Tool '{requested}' is ambiguous. Use one of: {', '.join(candidates)}.",
+        return (
+            f"Tool '{requested}' is ambiguous. Use one of: {', '.join(candidates)}."
         )
-    return _failure_text(_NOT_FOUND, f"No tool named '{requested}' is available.")
+    return f"No tool named '{requested}' is available."
 
 
 async def _visible_catalog(
     catalog: Callable[[], Sequence[CatalogEntry]],
     enabled: Callable[[str], Awaitable[bool]] | None,
 ) -> list[CatalogEntry]:
-    """Return the enabled subset of the *current* catalog.
-
-    A provider failure never hides a plugin: it is logged (slug only) and the
-    plugin is treated as enabled, so a Redis blip cannot break search.
-
-    The flag lookups are gathered (not awaited one by one) and, crucially, the
-    final snapshot is taken AFTER every await. The caller resolves and begins
-    dispatch synchronously from this result, so a generation retired during the
-    lookups can never be used: ``begin_call`` then counts against a snapshot
-    that is live at the moment it runs.
-    """
+    """Return the enabled subset of the *current* catalog."""
     if enabled is None:
         return list(catalog())
     initial = list(catalog())
@@ -342,11 +359,7 @@ def _redact_failure(
     redact: Redact | None,
     fallback: str,
 ) -> str:
-    """Redact plugin-derived failure text, failing closed on any error.
-
-    With no redactor configured the text is returned unchanged (unit-test mode),
-    exactly like :meth:`_PluginTool._redact_failure`.
-    """
+    """Redact plugin-derived failure text, failing closed on any error."""
     if redact is None:
         return text
     if captured is None:
@@ -357,13 +370,25 @@ def _redact_failure(
         return fallback
 
 
-class _MetaTool(FastMCPTool):
-    """A FastMCP tool whose async body is supplied as a closure.
+def _redact_message(
+    text: str,
+    *,
+    captured: tuple[str, ...] | None,
+    redact: Redact | None,
+) -> str | None:
+    """Redact a structured plugin message; ``None`` means fail closed."""
+    if redact is None:
+        return text
+    if captured is None:
+        return None
+    try:
+        return redact(text, captured)
+    except Exception:
+        return None
 
-    Stored as a :class:`PrivateAttr` so the pydantic model does not try to
-    serialise it. Raising :class:`~fastmcp.exceptions.ToolError` from the body
-    preserves the exact safe message on the wire.
-    """
+
+class _MetaTool(FastMCPTool):
+    """A FastMCP tool whose async body is supplied as a closure."""
 
     _impl: Callable[[dict[str, Any]], Awaitable[ToolResult]] = PrivateAttr()
 
@@ -382,6 +407,15 @@ class _MetaTool(FastMCPTool):
         return await self._impl(arguments)
 
 
+def _script_failure_text(failure: ScriptFailure) -> str:
+    lines = [_failure_text(failure.code, failure.message)]
+    if failure.line is not None:
+        lines.append(f"script line: {failure.line}")
+    lines.append("logs: " + json.dumps(failure.logs, ensure_ascii=False))
+    lines.append("calls: " + json.dumps(failure.calls, ensure_ascii=False))
+    return "\n".join(lines)
+
+
 def build_multiplexer_app(
     catalog: Catalog,
     host: PluginHost,
@@ -390,17 +424,99 @@ def build_multiplexer_app(
     redact: Redact | None = None,
     enabled: Callable[[str], Awaitable[bool]] | None = None,
     name: str = "custom-mcp",
+    results: ResultStore | None = None,
+    limits: ScriptLimits | None = None,
 ) -> StarletteWithLifespan:
-    """Build the streamable-HTTP app exposing ``search_tool`` and ``call_tool``.
-
-    ``catalog`` is evaluated per request, so the app always sees the router's live
-    mount table. ``enabled(slug)`` excludes plugins opted out of the multiplexed
-    channel (a provider failure counts as enabled). ``secrets_for``/``redact``
-    enable per-slug redaction of plugin-derived failures; without a redactor the
-    text is left unchanged.
-    """
+    """Build the streamable-HTTP app exposing the root meta-tools."""
     search_validator = Draft202012Validator(SEARCH_SCHEMA)
     call_validator = Draft202012Validator(CALL_SCHEMA)
+    script_validator = Draft202012Validator(RUN_SCRIPT_SCHEMA)
+
+    async def dispatch(requested: str, tool_arguments: Any) -> dict[str, Any]:
+        """Single tool-invocation path shared by call_tool and script callTool."""
+        entries = await _visible_catalog(catalog, enabled)
+        target, candidates = _resolve_tool(entries, requested)
+        if target is None:
+            raise DispatchError(
+                _NOT_FOUND, _not_found_message(requested, candidates)
+            )
+
+        try:
+            resolved_arguments = await resolve_refs(tool_arguments, results)
+        except InvalidReference as exc:
+            raise DispatchError(
+                _INVALID_ARGUMENTS,
+                f"Invalid arguments for tool '{target.slug}.{target.tool.name}': "
+                f"{exc.message}",
+            ) from None
+
+        schema_error = _first_argument_error(
+            Draft202012Validator(target.tool.input_schema), resolved_arguments
+        )
+        if schema_error is not None:
+            raise DispatchError(
+                _INVALID_ARGUMENTS,
+                _argument_error_message(
+                    f"{target.slug}.{target.tool.name}", schema_error
+                ),
+            )
+
+        if target.runtime.status is Status.NOT_CONNECTED:
+            raise DispatchError(
+                _NOT_CONNECTED,
+                f"Plugin '{target.slug}' is not connected. "
+                "Reconnect it in the dashboard.",
+            )
+
+        if target.begin_call is not None:
+            target.begin_call()
+        try:
+            captured = (
+                await _capture_secrets(secrets_for, target.slug)
+                if redact is not None
+                else None
+            )
+            try:
+                result = await host.call(
+                    target.runtime, "invoke_tool", target.tool.name, resolved_arguments
+                )
+            except PluginCallError as exc:
+                message = _redact_message(
+                    exc.safe_message, captured=captured, redact=redact
+                )
+                if message is None:
+                    raise DispatchError(_INTERNAL_ERROR, _INTERNAL_MESSAGE) from None
+                raise DispatchError(
+                    exc.kind,
+                    message,
+                    retryable=exc.kind in _RETRYABLE_HOST_KINDS,
+                ) from None
+            except Exception:
+                raise DispatchError(_INTERNAL_ERROR, _INTERNAL_MESSAGE) from None
+        finally:
+            if target.end_call is not None:
+                target.end_call()
+
+        if not isinstance(result, PluginToolResult):
+            raise DispatchError(_INTERNAL_ERROR, _INTERNAL_MESSAGE)
+
+        if result.ok:
+            payload = result.result
+            if not isinstance(payload, dict):
+                raise DispatchError(_INTERNAL_ERROR, _INTERNAL_MESSAGE)
+            return payload
+
+        failure = result.error
+        if failure is None:
+            raise DispatchError(_INTERNAL_ERROR, _INTERNAL_MESSAGE)
+        message = _redact_message(
+            failure.message, captured=captured, redact=redact
+        )
+        if message is None:
+            raise DispatchError(_INTERNAL_ERROR, _INTERNAL_MESSAGE)
+        raise DispatchError(failure.code, message, retryable=failure.retryable)
+
+    engine = ScriptEngine(dispatch=dispatch, results=results, limits=limits)
 
     async def _search(arguments: dict[str, Any]) -> ToolResult:
         error = _first_argument_error(search_validator, arguments)
@@ -415,13 +531,25 @@ def build_multiplexer_app(
         page = arguments.get("page", 1)
         page_size = arguments.get("page_size", _DEFAULT_PAGE_SIZE)
         entries = await _visible_catalog(catalog, enabled)
-        # Ranking is pure CPU and must never stall the single event loop.
         payload = await asyncio.to_thread(
             _search_payload, entries, query, page, page_size
         )
-        return ToolResult(
-            content=json.dumps(payload), structured_content=payload
-        )
+        return ToolResult(content=json.dumps(payload), structured_content=payload)
+
+    async def _save_result(value: Any) -> dict[str, Any]:
+        if results is None:
+            raise ToolError(
+                _failure_text(
+                    "result_store_unavailable", "Result storage is not configured."
+                )
+            )
+        try:
+            result_id = await results.save(value)
+        except ResultError as exc:
+            raise ToolError(
+                _failure_text(exc.code, exc.message, exc.retryable)
+            ) from None
+        return {"result_id": result_id, "preview": preview_value(value)}
 
     async def _call(arguments: dict[str, Any]) -> ToolResult:
         error = _first_argument_error(call_validator, arguments)
@@ -434,93 +562,46 @@ def build_multiplexer_app(
             )
         requested = arguments["tool"]
         tool_arguments = arguments.get("arguments", {})
-        entries = await _visible_catalog(catalog, enabled)
-        # No await between this snapshot and begin_call: the resolved generation
-        # is guaranteed to still be the published one when the call is counted.
-        target, candidates = _resolve_tool(entries, requested)
-        if target is None:
-            raise ToolError(_not_found_text(requested, candidates))
+        save = arguments.get("save", False)
+        try:
+            payload = await dispatch(requested, tool_arguments)
+        except DispatchError as exc:
+            raise ToolError(exc.text) from None
+        if save:
+            payload = await _save_result(payload)
+        return ToolResult(content=json.dumps(payload), structured_content=payload)
 
-        schema_error = _first_argument_error(
-            Draft202012Validator(target.tool.input_schema), tool_arguments
-        )
-        if schema_error is not None:
+    async def _run_script(arguments: dict[str, Any]) -> ToolResult:
+        error = _first_argument_error(script_validator, arguments)
+        if error is not None:
             raise ToolError(
                 _failure_text(
                     _INVALID_ARGUMENTS,
-                    _argument_error_message(
-                        f"{target.slug}.{target.tool.name}", schema_error
-                    ),
+                    _argument_error_message("run_script", error),
                 )
             )
-
-        if target.runtime.status is Status.NOT_CONNECTED:
-            raise ToolError(
-                _failure_text(
-                    _NOT_CONNECTED,
-                    f"Plugin '{target.slug}' is not connected. "
-                    "Reconnect it in the dashboard.",
-                )
-            )
-
-        fallback = _failure_text(_INTERNAL_ERROR, _INTERNAL_MESSAGE)
-        # Count this dispatch against the target slug's mounted generation so a
-        # concurrent reload/replace drains it before sealing/replacing the runtime
-        # (the same guarantee a direct ``/mcp/{slug}`` POST gets). Do this BEFORE
-        # the secret-capture await so a swap cannot seal the runtime in between.
-        if target.begin_call is not None:
-            target.begin_call()
+        script = arguments["script"]
+        save = arguments.get("save", False)
         try:
-            captured = (
-                await _capture_secrets(secrets_for, target.slug)
-                if redact is not None
-                else None
-            )
-            try:
-                result = await host.call(
-                    target.runtime, "invoke_tool", target.tool.name, tool_arguments
-                )
-            except PluginCallError as exc:
-                raise ToolError(
-                    _redact_failure(
-                        _failure_text(
-                            exc.kind,
-                            exc.safe_message,
-                            exc.kind in _RETRYABLE_HOST_KINDS,
-                        ),
-                        captured=captured,
-                        redact=redact,
-                        fallback=fallback,
-                    )
-                ) from None
-            except Exception:
-                raise ToolError(fallback) from None
-        finally:
-            if target.end_call is not None:
-                target.end_call()
-
-        if not isinstance(result, PluginToolResult):
-            raise ToolError(fallback)
-
-        if result.ok:
-            payload = result.result
-            if not isinstance(payload, dict):
-                raise ToolError(fallback)
-            return ToolResult(
-                content=json.dumps(payload), structured_content=payload
-            )
-
-        failure = result.error
-        if failure is None:
-            raise ToolError(fallback)
-        raise ToolError(
-            _redact_failure(
-                _failure_text(failure.code, failure.message, failure.retryable),
-                captured=captured,
-                redact=redact,
-                fallback=fallback,
-            )
-        )
+            outcome = await engine.run(script)
+        except ScriptFailure as failure:
+            raise ToolError(_script_failure_text(failure)) from None
+        payload: dict[str, Any]
+        if save:
+            saved = await _save_result(outcome.value)
+            payload = {
+                "result_id": saved["result_id"],
+                "preview": saved["preview"],
+                "logs": outcome.logs,
+                "calls": outcome.calls,
+            }
+        else:
+            payload = {
+                "value": outcome.value,
+                "logs": outcome.logs,
+                "calls": outcome.calls,
+            }
+        return ToolResult(content=json.dumps(payload), structured_content=payload)
 
     server: FastMCP[Any] = FastMCP(name)
     server.add_tool(
@@ -542,10 +623,20 @@ def build_multiplexer_app(
             description=(
                 "Invoke a plugin tool by its qualified '<plugin>.<tool>' name (or "
                 "a bare name that is unique across mounted plugins). Arguments are "
-                "validated against the tool's schema before dispatch."
+                "validated against the tool's schema before dispatch; {\"$ref\": "
+                "\"res_...\"} values are resolved first. With save=true returns "
+                "{result_id, preview} instead of the result."
             ),
             parameters=CALL_SCHEMA,
             impl=_call,
+        )
+    )
+    server.add_tool(
+        _MetaTool(
+            name="run_script",
+            description=RUN_SCRIPT_DESCRIPTION,
+            parameters=RUN_SCRIPT_SCHEMA,
+            impl=_run_script,
         )
     )
     return server.http_app(path="/", stateless_http=True, json_response=True)

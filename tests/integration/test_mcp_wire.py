@@ -768,6 +768,7 @@ async def test_multiplexer_end_to_end_and_toggle(
         assert {t.name for t in (await session.list_tools()).tools} == {
             "search_tool",
             "call_tool",
+            "run_script",
         }
         found = await session.call_tool("search_tool", {"query": "echo"})
         called = await session.call_tool(

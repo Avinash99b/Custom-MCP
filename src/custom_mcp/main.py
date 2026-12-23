@@ -33,7 +33,9 @@ from custom_mcp.backup import BackupService, RestoreService
 from custom_mcp.config import Settings, get_settings
 from custom_mcp.health import HealthScheduler
 from custom_mcp.logging import RequestContextMiddleware, configure_logging, get_logger
+from custom_mcp.mcp.results import RedisResultStore
 from custom_mcp.mcp.router import MCPRouter
+from custom_mcp.mcp.scripting import ScriptLimits
 from custom_mcp.plugins.host import PluginHost
 from custom_mcp.plugins.loader import PluginLoader
 from custom_mcp.plugins.logs import PluginLogs
@@ -286,6 +288,18 @@ def create_app(
             # Let the root ``/mcp`` multiplexer honour each plugin's opt-out
             # flag. The callable reads live Redis metadata per request.
             multiplex_enabled=plugin_manager.multiplex_enabled,
+            results=RedisResultStore(
+                async_redis,
+                ttl_seconds=resolved.RESULT_TTL_SECONDS,
+                max_bytes=resolved.RESULT_MAX_KB * 1024,
+            ),
+            script_limits=ScriptLimits(
+                timeout_seconds=resolved.SCRIPT_TIMEOUT_SECONDS,
+                cpu_seconds=resolved.SCRIPT_CPU_SECONDS,
+                memory_mb=resolved.SCRIPT_MEMORY_MB,
+                max_calls=resolved.SCRIPT_MAX_CALLS,
+                max_concurrent=resolved.SCRIPT_MAX_CONCURRENT,
+            ),
         )
     )
     backup_service = BackupService(plugin_manager, sync_redis)

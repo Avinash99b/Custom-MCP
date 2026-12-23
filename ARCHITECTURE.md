@@ -193,7 +193,7 @@ closes mounted lifespans then Redis.
 ## MCP multiplexer
 
 A root multiplexer is served at `/mcp` (and `/mcp/`) alongside the per-slug
-endpoints. It exposes exactly two MCP tools to an agent:
+endpoints. It exposes three MCP tools to an agent:
 
 - `search_tool({query, page=1, page_size=10})`: loose, case-insensitive search
   (token/prefix/substring on tool name, plugin slug, description and parameter
@@ -206,6 +206,33 @@ endpoints. It exposes exactly two MCP tools to an agent:
   through the plugin host. Failures use the adapter's `[code] message[
   (retryable)]` shape; plugin-derived failure text is redacted against the target
   slug's current secrets, failing closed to the generic message.
+- `run_script({script, save=false})`: runs JavaScript (QuickJS) with loops,
+  conditions, top-level `await` and `Promise.all`. The JS API is
+  `await callTool("slug.tool", args)` (returns the result object; failures throw
+  an `Error` with `code`, `message`, `retryable`), `await saveResult(value)`
+  (returns a `res_...` id), `await getResult(id)` (throws `not_found` when
+  missing/expired) and `console.log(...)` (returned in `logs`, capped). Success
+  returns `{value, logs, calls}`; with `save: true` it returns `{result_id,
+  preview, logs, calls}`. Failures are an MCP tool error carrying the message,
+  script line when available, logs and the list of already-completed calls
+  (`{name, ok}`), so the model knows which side effects happened; they are never
+  retried automatically. Every run uses a fresh QuickJS `Context` on its own
+  single thread (never the plugin worker pool); the context thread queues JS
+  requests and the event loop drains them, dispatching tool calls through the
+  same `dispatch(name, args)` path as `call_tool` (`asyncio.gather` for
+  concurrent calls), then settles each promise. `call_tool` also accepts
+  `save: true` (returns `{result_id, preview}`) and expands any
+  `{"$ref": "res_x.items.0.id"}` argument value from the result store before
+  schema validation; a bad/expired ref is `invalid_arguments`.
+- **Result handles.** Saved values live in Redis at `core:result:{id}` with
+  `RESULT_TTL_SECONDS` and are capped at `RESULT_MAX_KB`; the `core:` namespace
+  and TTL keep them out of backups.
+- **Script limits.** `SCRIPT_TIMEOUT_SECONDS` bounds the whole run including
+  tool calls; `SCRIPT_CPU_SECONDS` (`set_time_limit`) and `SCRIPT_MEMORY_MB`
+  (`set_memory_limit`) stop runaway JS; `SCRIPT_MAX_CALLS` caps `callTool`
+  invocations; `SCRIPT_MAX_CONCURRENT` caps simultaneous runs (an extra run is
+  rejected with `script_busy`). A script with an empty queue and no result fails
+  as `script_stalled`.
 
 The catalog is read live from the router's mount table on every request, so a
 search or call always sees the current mounts with no rebuild when plugins

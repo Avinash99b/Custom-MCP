@@ -25,11 +25,46 @@ dashboard (Phase 5) and portable backup/restore with the dashboard settings area
   removes only that plugin's code/state/logs.
 - Each loaded plugin is exposed as a stateless streamable-HTTP MCP server at
   `/mcp/{slug}/` (both trailing-slash forms) using the owner bearer token.
-- A root **multiplexer** MCP server at `/mcp` (and `/mcp/`) exposes two meta-tools:
-  `search_tool` (loose, paginated discovery across every plugin's tools) and
-  `call_tool` (dispatch by qualified `<slug>.<tool>` name). Each plugin can be
-  opted out of the multiplexed channel without affecting its own endpoint; see
-  [MCP multiplexer](ARCHITECTURE.md#mcp-multiplexer).
+- A root **multiplexer** MCP server at `/mcp` (and `/mcp/`) exposes three
+  meta-tools: `search_tool` (loose, paginated discovery across every plugin's
+  tools), `call_tool` (dispatch by qualified `<slug>.<tool>` name, with optional
+  `save: true` result handles and `$ref` argument expansion), and `run_script`
+  (JavaScript/QuickJS tool chaining with loops, conditions and `Promise.all`).
+  Each plugin can be opted out of the multiplexed channel without affecting its
+  own endpoint; see [MCP multiplexer](ARCHITECTURE.md#mcp-multiplexer).
+
+## JavaScript tool chaining (`run_script`)
+
+`run_script({script, save=false})` executes the script body inside an async
+function with top-level `await` and `return`:
+
+```js
+const found = await callTool("github.search_issues", {query: "bug"});
+const ids = found.items.map(item => item.id);
+const details = await Promise.all(
+  ids.slice(0, 3).map(id => callTool("github.get_issue", {id}))
+);
+console.log("checked", details.length);
+return details.map(d => ({id: d.id, title: d.title}));
+```
+
+- `await callTool("slug.tool", args)` returns the result object; a failed call
+  throws an `Error` with `code`, `message` and `retryable`.
+- `await saveResult(value)` stores any JSON value and returns a `res_...` id;
+  `await getResult(id)` returns it (throws `not_found` if missing or expired).
+- `console.log(...)` output is returned in `logs` (capped).
+- Success returns `{value, logs, calls}`; `save: true` replaces `value` with
+  `result_id` and a truncated `preview`.
+- Failures return an MCP tool error with the message, script line if available,
+  logs and the list of calls already completed (`{name, ok}`). They are never
+  retried automatically.
+
+Saved results live in Redis at `core:result:{id}` (TTL, excluded from backups).
+`call_tool` accepts `save: true` and expands `{"$ref": "res_x.items.0.id"}`
+values before schema validation. Limits (environment variables, defaults):
+`SCRIPT_TIMEOUT_SECONDS=60` (whole run), `SCRIPT_CPU_SECONDS=5`,
+`SCRIPT_MEMORY_MB=64`, `SCRIPT_MAX_CALLS=100`, `SCRIPT_MAX_CONCURRENT=4`,
+`RESULT_TTL_SECONDS=3600`, `RESULT_MAX_KB=1024`.
 - `GET /api/backup` streams a portable backup ZIP (optionally filtered with
   `?plugins=a,b`) and `POST /api/restore` imports one (multipart `file`,
   `mode=skip|replace`, optional `slugs=a,b`); see

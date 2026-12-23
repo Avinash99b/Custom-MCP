@@ -126,6 +126,13 @@ class Settings:
     SESSION_TTL_HOURS: int
     COOKIE_SECURE: bool
     LOG_LEVEL: str
+    SCRIPT_TIMEOUT_SECONDS: int
+    SCRIPT_CPU_SECONDS: int
+    SCRIPT_MEMORY_MB: int
+    SCRIPT_MAX_CALLS: int
+    SCRIPT_MAX_CONCURRENT: int
+    RESULT_TTL_SECONDS: int
+    RESULT_MAX_KB: int
 
     @property
     def origin(self) -> str:
@@ -203,6 +210,27 @@ class Settings:
             ),
             COOKIE_SECURE=cookie_secure,
             LOG_LEVEL=_parse_log_level(env.get("LOG_LEVEL")),
+            SCRIPT_TIMEOUT_SECONDS=_parse_int(
+                "SCRIPT_TIMEOUT_SECONDS", env.get("SCRIPT_TIMEOUT_SECONDS"), 60, minimum=1
+            ),
+            SCRIPT_CPU_SECONDS=_parse_int(
+                "SCRIPT_CPU_SECONDS", env.get("SCRIPT_CPU_SECONDS"), 5, minimum=1
+            ),
+            SCRIPT_MEMORY_MB=_parse_int(
+                "SCRIPT_MEMORY_MB", env.get("SCRIPT_MEMORY_MB"), 64, minimum=1
+            ),
+            SCRIPT_MAX_CALLS=_parse_int(
+                "SCRIPT_MAX_CALLS", env.get("SCRIPT_MAX_CALLS"), 100, minimum=1
+            ),
+            SCRIPT_MAX_CONCURRENT=_parse_int(
+                "SCRIPT_MAX_CONCURRENT", env.get("SCRIPT_MAX_CONCURRENT"), 4, minimum=1
+            ),
+            RESULT_TTL_SECONDS=_parse_int(
+                "RESULT_TTL_SECONDS", env.get("RESULT_TTL_SECONDS"), 3600, minimum=1
+            ),
+            RESULT_MAX_KB=_parse_int(
+                "RESULT_MAX_KB", env.get("RESULT_MAX_KB"), 1024, minimum=1
+            ),
         )
 
 

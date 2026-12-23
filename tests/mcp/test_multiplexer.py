@@ -1,4 +1,4 @@
-"""Wire tests for the root ``/mcp`` multiplexer (search_tool / call_tool).
+"""Wire tests for the root ``/mcp`` multiplexer (search/call/run_script).
 
 Requests are driven through a real ``mcp`` streamable-HTTP client bound to the
 router with an injected ``httpx.AsyncClient`` factory, exactly like
@@ -212,14 +212,14 @@ async def _mount_echo(router: MCPRouter, slug: str = "alpha") -> PluginRuntime:
 
 
 @pytest.mark.parametrize("path", ["/mcp/", "/mcp"])
-async def test_initialize_exposes_exactly_two_tools(path: str) -> None:
+async def test_initialize_exposes_exactly_three_tools(path: str) -> None:
     router = MCPRouter(cast("PluginHost", _StubHost()))
     app = _app(router)
     async with _wire(app, path) as session:
         init = await session.initialize()
         assert init.serverInfo.name == "custom-mcp"
         tools = {tool.name for tool in (await session.list_tools()).tools}
-    assert tools == {"search_tool", "call_tool"}
+    assert tools == {"search_tool", "call_tool", "run_script"}
 
 
 # --- search_tool ------------------------------------------------------------
