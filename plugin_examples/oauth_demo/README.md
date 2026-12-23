@@ -18,8 +18,12 @@ only whether one is present and which subject it authenticates.
 The host owns the browser redirect and the single-use state; the plugin only
 produces URLs and exchanges codes:
 
-1. **`connect()`** returns `oauth_required` until a valid access token is stored
-   (present and not past `oauth_expires_at`), then `connected`.
+1. **`connect()`** returns `connected` when a valid access token is stored
+   (present and not past `oauth_expires_at`). With an expired access token and a
+   stored refresh token it attempts `refresh()`; success returns `connected`, a
+   rejected refresh token returns `oauth_required`, and a transient failure
+   returns `auth_expired` so the health scheduler retries. Otherwise it returns
+   `oauth_required`.
 2. **`get_oauth_sign_in_url(state)`** mints a PKCE `code_verifier`
    (`secrets.token_urlsafe(64)`, 86 characters, inside RFC 7636's 43–128 range),
    stores it in scoped **data** under `pkce:{state}` with a 600-second TTL, and
@@ -54,8 +58,11 @@ produces URLs and exchanges codes:
 4. **`refresh()`** POSTs `grant_type=refresh_token` (with the stored refresh
    token and `client_id`), rotates the stored access/refresh/expiry values, and
    returns `connected`. With no stored refresh token it returns `auth_expired`.
-   The health scheduler calls this under its lifecycle lock, so the new refresh
-   token is written before the new access token.
+   An explicit `invalid_grant` clears the dead derived tokens and returns
+   `auth_expired`; client-configuration errors (e.g. `invalid_client`) and
+   transient 429/5xx/network failures return `error` without discarding the
+   refresh token. The health scheduler calls this under its lifecycle lock, so
+   the new refresh token is written before the new access token.
 
 5. **`invoke_tool`** maps provider failures: `401`/`403` → non-retryable
    `auth_expired`; timeout/connection error/`5xx` → retryable

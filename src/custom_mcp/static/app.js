@@ -530,6 +530,14 @@
     renderManifest(detail.manifest);
     renderUrl("detail-endpoint", detail.endpoint_url || detail.endpoint);
     renderUrl("detail-callback", detail.callback_url);
+    var signIn = byId("detail-sign-in");
+    if (signIn) {
+      var supportsOauth =
+        Array.isArray(detail.auth_methods) &&
+        detail.auth_methods.indexOf("oauth") !== -1;
+      signIn.hidden = !supportsOauth;
+      signIn.disabled = !supportsOauth;
+    }
     renderTools(detail.tools);
     renderStringList(
       "detail-secrets",
@@ -575,6 +583,11 @@
     var detailError = byId("detail-error");
     detailError.textContent = "";
     detailError.hidden = true;
+    var signIn = byId("detail-sign-in");
+    if (signIn) {
+      signIn.hidden = true;
+      signIn.disabled = true;
+    }
   }
 
   function showDialog(id) {
@@ -706,6 +719,83 @@
       showToast("Reloaded " + slug + ".");
     } catch (err) {
       reportActionError(err);
+    }
+  }
+
+  async function doSignIn() {
+    var slug = currentSlug;
+    if (!slug || routeSlug() !== slug || !lastDetail || lastDetail.slug !== slug) {
+      return;
+    }
+    var button = byId("detail-sign-in");
+    if (button) {
+      button.disabled = true;
+    }
+    var navigating = false;
+    try {
+      var result = await apiFetch(
+        "/api/plugins/" + encodeURIComponent(slug) + "/connect",
+        {
+          method: "POST",
+          headers: { "Content-Type": "application/json" },
+          body: JSON.stringify({ mode: "oauth", credentials: {} }),
+        }
+      );
+      // Ignore a stale response if the user moved to another plugin/dialog.
+      if (
+        routeSlug() !== slug ||
+        currentSlug !== slug ||
+        !lastDetail ||
+        lastDetail.slug !== slug
+      ) {
+        return;
+      }
+      var redirectUrl =
+        result && typeof result.redirect_url === "string"
+          ? result.redirect_url
+          : "";
+      // Only follow an absolute http(s) URL the server produced.
+      if (!/^https?:\/\//i.test(redirectUrl)) {
+        redirectUrl = "";
+      }
+      if (redirectUrl) {
+        navigating = true;
+        window.location.assign(redirectUrl);
+        return;
+      }
+      await refreshDetail(slug);
+      await loadSummaries();
+      if (routeSlug() !== slug || currentSlug !== slug) {
+        return;
+      }
+      var status =
+        result && typeof result.status === "string" ? result.status : "";
+      if (status === "connected") {
+        showToast("Signed in for " + slug + ".");
+      } else if (status === "oauth_required" || status === "auth_expired") {
+        showToast(
+          "Sign-in could not start for " +
+            slug +
+            ". Check the OAuth client credentials.",
+          true
+        );
+      } else {
+        showToast(
+          "Sign-in failed for " + slug + (status ? " (" + status + ")." : "."),
+          true
+        );
+      }
+    } catch (err) {
+      if (routeSlug() === slug && currentSlug === slug) {
+        reportActionError(err);
+      }
+    } finally {
+      if (!navigating && routeSlug() === slug && currentSlug === slug) {
+        var node = byId("detail-sign-in");
+        if (node) {
+          node.disabled = false;
+        }
+      }
     }
   }
 
@@ -868,6 +958,19 @@
           ? lastDetail.auth_mode
           : modes[0];
       select.value = preferred;
+    }
+    var connectInfo = byId("connect-info");
+    if (connectInfo) {
+      var secretNames = Array.isArray(lastDetail.secret_names)
+        ? lastDetail.secret_names
+        : [];
+      if (secretNames.indexOf("core.oauth_client_id") !== -1) {
+        connectInfo.textContent =
+          "OAuth client credentials are already stored. Leave both fields blank to reuse them; connecting opens the provider sign-in page.";
+      } else {
+        connectInfo.textContent =
+          "Leave the client id blank to reuse the one already stored. Connecting opens the provider sign-in page, which returns to this dashboard. If no client id is stored yet, enter the client id and secret first.";
+      }
     }
     byId("connect-key").value = "";
     byId("connect-client-id").value = "";
@@ -1306,6 +1409,7 @@
     byId("detail-refresh-logs").addEventListener("click", refreshLogs);
     byId("detail-multiplex").addEventListener("change", doToggleMultiplex);
     byId("detail-connect").addEventListener("click", openConnectDialog);
+    byId("detail-sign-in").addEventListener("click", doSignIn);
     byId("detail-disconnect").addEventListener("click", doDisconnect);
     byId("detail-reload").addEventListener("click", doReload);
     byId("detail-remove").addEventListener("click", doRemove);

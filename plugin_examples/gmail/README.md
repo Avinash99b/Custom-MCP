@@ -33,8 +33,13 @@ or `\n` (header-injection guard) — a rejected call makes no upstream request.
 The host owns the browser redirect and the single-use state; the plugin only
 produces URLs and exchanges codes:
 
-1. **`connect()`** returns `oauth_required` until a valid access token is stored
-   (present and not past `gmail_expires_at`), then `connected`.
+1. **`connect()`** returns `connected` when a valid access token is stored
+   (present and not past `gmail_expires_at`). If the access token is expired but
+   a refresh token is present, it attempts `refresh()`: success returns
+   `connected`, a rejected refresh token returns `oauth_required` (so the
+   browser sign-in can run), and a transient token-endpoint failure returns
+   `auth_expired` so the health scheduler keeps retrying. With no refresh token
+   it returns `oauth_required`.
 2. **`get_oauth_sign_in_url(state)`** mints a PKCE `code_verifier`
    (`secrets.token_urlsafe(64)`), stores it in scoped **data** under
    `pkce:{state}` with a 600-second TTL, and returns the Google authorize URL:
@@ -78,8 +83,13 @@ produces URLs and exchanges codes:
 4. **`refresh()`** POSTs `grant_type=refresh_token` (with the stored refresh
    token, `client_id`, and `client_secret` when present), rotates the stored
    access/refresh/expiry values, and returns `connected`. With no stored refresh
-   token it returns `auth_expired`. The new refresh token is written **before**
-   the new access token so the long-lived credential is never left stale.
+   token it returns `auth_expired`. An explicit `invalid_grant` response clears
+   the dead derived tokens and returns `auth_expired`; client-configuration
+   errors (e.g. `invalid_client`) and transient 429/5xx/network failures return
+   `error` without discarding the refresh token (the health scheduler retries,
+   and `connect()` surfaces transient failures as `auth_expired`). The new
+   refresh token is written **before** the new access token so the long-lived
+   credential is never left stale.
 
 5. **`invoke_tool`** maps Gmail API failures: `401`/`403` → non-retryable
    `auth_expired`; `404` → `not_found`; `429` → retryable `rate_limited`;
@@ -98,7 +108,15 @@ produces URLs and exchanges codes:
 
 The reserved keys `core.oauth_client_id` (and optional `core.oauth_client_secret`)
 are written by the **core** before the credential hook runs. The plugin reads
-them but never copies them into a tool result, a log line, or plugin data.
+them but never copies them into a tool result, a log line, or plugin data. A
+plugin disconnect wipes the derived `gmail_*` secrets but the core preserves
+`core.oauth_client_id`/`core.oauth_client_secret`, so a later **Sign In** reuses
+them without re-entering the OAuth client credentials.
+
+> **Google refresh-token expiry:** if the Google Cloud OAuth consent screen is in
+> **Testing** status, Google expires refresh tokens after 7 days, forcing a fresh
+> sign-in regardless of the plugin. Publish the app to **Production** (or use an
+> Internal app) to keep refresh tokens valid.
 
 ## Callback URL
 

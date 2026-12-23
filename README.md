@@ -355,9 +355,14 @@ Selecting a row opens the detail dialog (also addressable directly as
   immediately; `api_key` asks for the key in a field and submits
   `{"mode":"api_key","credentials":{"api_key":"..."}}`; `oauth` asks for an
   optional client id and client secret and then redirects the browser to the
-  provider to sign in (see [OAuth](#oauth)).
-- **Disconnect** runs the plugin's disconnect hook, wipes its stored secrets and
-  resets its connection status.
+  provider to sign in (see [OAuth](#oauth)). An **oauth** plugin also gets a
+  one-click **Sign In** button that reuses stored client credentials and opens
+  the provider sign-in page directly.
+- **Disconnect** runs the plugin's disconnect hook, wipes its session secrets
+  (derived tokens and any `core.api_key`) and resets its connection status. The
+  OAuth app credentials (`core.oauth_client_id` / `core.oauth_client_secret`)
+  are preserved so the next **Sign In** does not require re-entering them; only
+  **Remove** deletes them.
 - **Reload** re-extracts the stored package, unloads the old runtime and loads a
   fresh generation.
 - **Remove** deletes the plugin after a destructive confirmation.

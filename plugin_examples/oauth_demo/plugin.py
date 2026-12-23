@@ -68,6 +68,10 @@ HTTP_TIMEOUT = 5.0
 #: PKCE verifier length (RFC 7636 allows 43-128 characters).
 _VERIFIER_BYTES = 64
 
+#: OAuth token-endpoint error code meaning the grant/refresh token is dead and
+#: the owner must sign in again (other 4xx codes are client/config errors).
+_REVOKED_REFRESH_ERRORS = frozenset({"invalid_grant"})
+
 _NOT_FOUND = "not_found"
 _AUTH_EXPIRED = "auth_expired"
 _UPSTREAM_UNAVAILABLE = "upstream_unavailable"
@@ -159,14 +163,38 @@ class OAuthDemoPlugin(MCPPlugin):
         return tools
 
     def connect(self) -> ConnectResult:
-        if self._access_token() is None or self._is_expired():
-            self._last_status = Status.OAUTH_REQUIRED
+        if self._access_token() is not None and not self._is_expired():
+            self._last_status = Status.CONNECTED
             return ConnectResult(
-                status=Status.OAUTH_REQUIRED, message="OAuth sign-in required."
+                status=Status.CONNECTED,
+                message="Connected with the stored OAuth token.",
             )
-        self._last_status = Status.CONNECTED
+        if self._refresh_token() is not None:
+            status, reason = self._refresh_outcome()
+            if status is Status.CONNECTED:
+                return ConnectResult(
+                    status=Status.CONNECTED,
+                    message="Refreshed the stored OAuth token.",
+                )
+            if reason == "transient":
+                # Transient provider failure: report auth_expired so the health
+                # scheduler retries the refresh.
+                self._last_status = Status.AUTH_EXPIRED
+                return ConnectResult(
+                    status=Status.AUTH_EXPIRED,
+                    message="The OAuth token endpoint is unavailable.",
+                )
+            if reason == "client_error":
+                # Re-signing in cannot fix a bad OAuth client configuration.
+                self._last_status = Status.ERROR
+                return ConnectResult(
+                    status=Status.ERROR,
+                    message="The identity provider rejected the OAuth client configuration.",
+                )
+            # ``invalid_grant``: stale tokens were cleared; sign in again.
+        self._last_status = Status.OAUTH_REQUIRED
         return ConnectResult(
-            status=Status.CONNECTED, message="Connected with the stored OAuth token."
+            status=Status.OAUTH_REQUIRED, message="OAuth sign-in required."
         )
 
     def ping(self) -> Status:
@@ -286,11 +314,21 @@ class OAuthDemoPlugin(MCPPlugin):
         )
 
     def refresh(self) -> Status:
-        """Rotate the stored refresh token, or report an expired auth."""
+        """Rotate the stored refresh token, or report an expired auth.
+
+        Only an explicit ``invalid_grant`` clears the dead tokens and reports
+        ``auth_expired``; client-configuration errors and transient endpoint
+        failures report ``error``.
+        """
+        status, _reason = self._refresh_outcome()
+        return status
+
+    def _refresh_outcome(self) -> tuple[Status, str]:
+        """Attempt a refresh, returning ``(status, reason)`` for connect()."""
         refresh_token = self._refresh_token()
         if refresh_token is None:
             self._last_status = Status.AUTH_EXPIRED
-            return Status.AUTH_EXPIRED
+            return Status.AUTH_EXPIRED, "invalid_grant"
 
         payload = {
             "grant_type": "refresh_token",
@@ -307,21 +345,34 @@ class OAuthDemoPlugin(MCPPlugin):
             )
             status_code = int(response.status_code)
         except requests.RequestException:
-            return Status.ERROR
-
-        if not 200 <= status_code < 300:
-            if status_code in (400, 401, 403):
-                self._last_status = Status.AUTH_EXPIRED
-                return Status.AUTH_EXPIRED
-            return Status.ERROR
+            self._last_status = Status.ERROR
+            return Status.ERROR, "transient"
 
         body = _decode_payload(response)
+        if not 200 <= status_code < 300:
+            error_code = _token_error_code(body)
+            if status_code in (400, 401, 403):
+                if error_code in _REVOKED_REFRESH_ERRORS:
+                    self._clear_tokens()
+                    self._last_status = Status.AUTH_EXPIRED
+                    return Status.AUTH_EXPIRED, "invalid_grant"
+                self._last_status = Status.ERROR
+                return Status.ERROR, "client_error"
+            # 429 / 5xx: transient.
+            self._last_status = Status.ERROR
+            return Status.ERROR, "transient"
+
         if body is None or not _valid_token(body.get("access_token")):
-            return Status.ERROR
+            self._last_status = Status.ERROR
+            return Status.ERROR, "transient"
 
         self._apply_token_payload(body, rotated=True)
         self._last_status = Status.CONNECTED
-        return Status.CONNECTED
+        return Status.CONNECTED, "connected"
+
+    def _clear_tokens(self) -> None:
+        for key in (ACCESS_TOKEN_KEY, REFRESH_TOKEN_KEY, EXPIRES_AT_KEY):
+            self.ctx.secrets.delete(key)
 
     # --- internal helpers ---------------------------------------------------
 
@@ -441,6 +492,15 @@ def _secret_string(value: Any) -> str | None:
 def _valid_token(value: Any) -> bool:
     """Whether ``value`` looks like a usable non-empty token string."""
     return isinstance(value, str) and bool(value)
+
+
+def _token_error_code(body: Any) -> str:
+    """Return the OAuth ``error`` code from a token error body, lower-cased."""
+    if isinstance(body, dict):
+        error = body.get("error")
+        if isinstance(error, str):
+            return error.strip().lower()
+    return ""
 
 
 def _decode_payload(response: requests.Response) -> dict[str, Any] | None:

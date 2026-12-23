@@ -252,6 +252,90 @@ def test_connect_with_expired_token_is_oauth_required(example: Any) -> None:
     assert plugin.connect().status is Status.OAUTH_REQUIRED
 
 
+def test_connect_refreshes_an_expired_access_token(
+    example: Any,
+    mock_oauth_provider: MockOAuthProvider,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    _point_at_provider(monkeypatch, mock_oauth_provider)
+    plugin, _, secrets, _ = _make_plugin(
+        example, client_id=mock_oauth_provider.client_id
+    )
+    _exchange(plugin, mock_oauth_provider)
+    old_access = secrets.get("oauth_access_token")
+
+    secrets.set("oauth_expires_at", time.time() - 1)
+    result = plugin.connect()
+
+    assert result.status is Status.CONNECTED
+    new_access = secrets.get("oauth_access_token")
+    assert new_access != old_access
+    assert new_access in mock_oauth_provider.active_access_tokens
+
+
+def test_connect_rejected_refresh_requires_sign_in(
+    example: Any,
+    mock_oauth_provider: MockOAuthProvider,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    _point_at_provider(monkeypatch, mock_oauth_provider)
+    plugin, _, secrets, _ = _make_plugin(
+        example, client_id=mock_oauth_provider.client_id
+    )
+    secrets.set("oauth_access_token", "old-access")
+    secrets.set("oauth_refresh_token", "not-a-real-refresh-token")
+    secrets.set("oauth_expires_at", time.time() - 1)
+    assert plugin.connect().status is Status.OAUTH_REQUIRED
+    assert secrets.get("oauth_access_token") is None
+    assert secrets.get("oauth_refresh_token") is None
+    assert secrets.get("oauth_expires_at") is None
+
+
+def test_refresh_invalid_client_is_not_treated_as_revoked_grant(
+    example: Any, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    plugin, _, secrets, _ = _make_plugin(example, client_id="client-1")
+    secrets.set("oauth_access_token", "old-access")
+    secrets.set("oauth_refresh_token", "refresh-1")
+    secrets.set("oauth_expires_at", time.time() - 1)
+    _install_http(
+        monkeypatch,
+        example,
+        response=FakeResponse(401, {"error": "invalid_client"}),
+    )
+    assert plugin.refresh() is Status.ERROR
+    assert plugin.connect().status is Status.ERROR
+    assert secrets.get("oauth_refresh_token") == "refresh-1"
+
+
+def test_refresh_5xx_is_transient_and_connect_reports_auth_expired(
+    example: Any, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    plugin, _, secrets, _ = _make_plugin(example, client_id="client-1")
+    secrets.set("oauth_access_token", "old-access")
+    secrets.set("oauth_refresh_token", "refresh-1")
+    secrets.set("oauth_expires_at", time.time() - 1)
+    _install_http(
+        monkeypatch,
+        example,
+        response=FakeResponse(503, {"error": "temporarily_unavailable"}),
+    )
+    assert plugin.refresh() is Status.ERROR
+    assert plugin.connect().status is Status.AUTH_EXPIRED
+    assert secrets.get("oauth_refresh_token") == "refresh-1"
+
+
+def test_connect_transient_refresh_failure_is_auth_expired(
+    example: Any, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    plugin, _, secrets, _ = _make_plugin(example, client_id="client-1")
+    secrets.set("oauth_access_token", "old-access")
+    secrets.set("oauth_refresh_token", "refresh-1")
+    secrets.set("oauth_expires_at", time.time() - 1)
+    _install_http(monkeypatch, example, exc=requests.Timeout("slow"))
+    assert plugin.connect().status is Status.AUTH_EXPIRED
+
+
 # ---------------------------------------------------------------------------
 # on_oauth_credentials_set observes the core-stored client id
 # ---------------------------------------------------------------------------

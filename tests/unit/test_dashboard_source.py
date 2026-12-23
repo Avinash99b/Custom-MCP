@@ -67,6 +67,7 @@ REQUIRED_IDS = (
     "detail-logs",
     "detail-refresh-logs",
     "detail-connect",
+    "detail-sign-in",
     "detail-disconnect",
     "detail-reload",
     "detail-remove",
@@ -161,3 +162,47 @@ def test_app_js_drives_backup_and_restore_endpoints() -> None:
     source = _read(APP_JS)
     assert "/api/backup" in source
     assert "/api/restore" in source
+
+
+def test_sign_in_handler_posts_empty_oauth_credentials_and_guards_redirect() -> None:
+    source = _read(APP_JS)
+    match = re.search(r"async function doSignIn\(\) \{(.*?)\n  \}\n", source, re.S)
+    assert match is not None, "missing doSignIn handler"
+    handler = match.group(1)
+    assert re.search(
+        r'JSON\.stringify\(\s*\{\s*mode:\s*"oauth",\s*credentials:\s*\{\s*\}\s*\}\s*\)',
+        handler,
+    ), "Sign In must post mode=oauth with empty credentials"
+    assert r"/^https?:\/\//i" in handler, "redirect_url must be an absolute http(s) URL"
+    assert "window.location.assign(redirectUrl)" in handler
+    assert "routeSlug() === slug" in handler
+    assert "currentSlug === slug" in handler
+    assert "reportActionError(err)" in handler
+    # The stale-route guard must run BEFORE any redirect navigation.
+    assert handler.index("routeSlug() !== slug") < handler.index(
+        "window.location.assign(redirectUrl)"
+    ), "stale responses must not navigate the browser"
+    assert 'status === "connected"' in handler, (
+        "success toast must depend on the returned status"
+    )
+
+
+def test_sign_in_button_is_shown_only_for_oauth_plugins() -> None:
+    source = _read(APP_JS)
+    assert 'indexOf("oauth") !== -1' in source
+    assert 'byId("detail-sign-in").hidden' in source or "signIn.hidden = !supportsOauth" in source
+    assert "signIn.disabled = true" in source
+
+
+def test_connect_dialog_reports_stored_oauth_credentials() -> None:
+    source = _read(APP_JS)
+    match = re.search(
+        r"function openConnectDialog\(\) \{(.*?)\n  \}\n", source, re.S
+    )
+    assert match is not None, "missing openConnectDialog"
+    body = match.group(1)
+    assert "core.oauth_client_id" in body
+    assert "lastDetail.secret_names" in body
+    assert "connectInfo.textContent" in body
+    assert "OAuth client credentials are already stored" in body
+    assert "client id" in body and "secret" in body

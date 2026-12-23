@@ -708,6 +708,246 @@ async function scenarioOauthRedirect() {
   };
 }
 
+// The one-click Sign In action posts empty OAuth credentials and follows an
+// absolute http(s) redirect_url without touching the connect dialog.
+async function scenarioSignInRedirect() {
+  const env = makeEnv();
+  vm.runInContext(source, env.sandbox, { filename: "app.js" });
+  await tick();
+  await tick();
+
+  env.setHash("#/plugins/alpha-key");
+  env.fireHash();
+  await tick();
+  const oauthDetail = detail("alpha-key");
+  oauthDetail.auth_methods = ["oauth"];
+  env.resolveDetail("alpha-key", env.makeResponse(200, oauthDetail));
+  await tick();
+  await tick();
+
+  const visible = !env.registry["detail-sign-in"].hidden;
+  env.registry["detail-sign-in"].dispatch("click");
+  await tick();
+  env.connectPending[env.pendingConnect("alpha-key")](env.makeResponse(200, Object.assign(
+    detail("alpha-key"),
+    { status: "oauth_required", redirect_url: "https://provider.example/sign-in" }
+  )));
+  await tick();
+  await tick();
+
+  return {
+    visible,
+    connect_posts: env.connectPosts.slice(),
+    assigned: env.assigned.slice(),
+  };
+}
+
+// A non-http redirect_url is ignored; the handler refreshes the detail and
+// reports success while reusing the stored credentials.
+async function scenarioSignInRejectRedirect() {
+  const env = makeEnv();
+  vm.runInContext(source, env.sandbox, { filename: "app.js" });
+  await tick();
+  await tick();
+
+  env.setHash("#/plugins/alpha-key");
+  env.fireHash();
+  await tick();
+  const oauthDetail = detail("alpha-key");
+  oauthDetail.auth_methods = ["oauth"];
+  oauthDetail.secret_names = ["core.oauth_client_id"];
+  env.resolveDetail("alpha-key", env.makeResponse(200, oauthDetail));
+  await tick();
+  await tick();
+
+  env.registry["detail-sign-in"].dispatch("click");
+  await tick();
+  env.connectPending[env.pendingConnect("alpha-key")](env.makeResponse(200, Object.assign(
+    detail("alpha-key"),
+    { status: "connected", redirect_url: "javascript:alert(1)" }
+  )));
+  await tick();
+  await tick();
+  const queue = env.detailQueue("alpha-key");
+  const refreshed = detail("alpha-key", "connected");
+  refreshed.auth_methods = ["oauth"];
+  refreshed.secret_names = ["core.oauth_client_id"];
+  queue[0](env.makeResponse(200, refreshed));
+  await tick();
+  await tick();
+
+  return {
+    assigned: env.assigned.slice(),
+    toast: env.registry["toast"].textContent,
+    detail_status: env.registry["detail-status"].textContent,
+  };
+}
+
+// A 422 from the Sign In endpoint re-enables the button and surfaces the error.
+async function scenarioSignInError() {
+  const env = makeEnv();
+  vm.runInContext(source, env.sandbox, { filename: "app.js" });
+  await tick();
+  await tick();
+
+  env.setHash("#/plugins/alpha-key");
+  env.fireHash();
+  await tick();
+  const oauthDetail = detail("alpha-key");
+  oauthDetail.auth_methods = ["oauth"];
+  env.resolveDetail("alpha-key", env.makeResponse(200, oauthDetail));
+  await tick();
+  await tick();
+
+  env.registry["detail-sign-in"].dispatch("click");
+  await tick();
+  env.connectPending[env.pendingConnect("alpha-key")](env.makeResponse(422, {
+    error: { message: "A client id is required.", code: "validation_error" },
+  }));
+  await tick();
+  await tick();
+
+  return {
+    button_disabled: env.registry["detail-sign-in"].disabled,
+    toast: env.registry["toast"].textContent,
+    banner: env.registry["error-banner"].textContent,
+    assigned: env.assigned.slice(),
+  };
+}
+
+// A stale sign-in completion (user already moved to another plugin) must not
+// navigate the browser to the old plugin's provider.
+async function scenarioSignInNavigateAwayRedirect() {
+  const env = makeEnv();
+  vm.runInContext(source, env.sandbox, { filename: "app.js" });
+  await tick();
+  await tick();
+
+  env.setHash("#/plugins/alpha-key");
+  env.fireHash();
+  await tick();
+  const oauthDetail = detail("alpha-key");
+  oauthDetail.auth_methods = ["oauth"];
+  oauthDetail.secret_names = ["core.oauth_client_id"];
+  env.resolveDetail("alpha-key", env.makeResponse(200, oauthDetail));
+  await tick();
+  await tick();
+
+  env.registry["detail-sign-in"].dispatch("click");
+  await tick();
+  env.setHash("#/plugins/beta-key");
+  env.fireHash();
+  await tick();
+
+  env.connectPending[env.pendingConnect("alpha-key")](env.makeResponse(200, Object.assign(
+    detail("alpha-key"),
+    { status: "oauth_required", redirect_url: "https://provider.example/sign-in" }
+  )));
+  await tick();
+  await tick();
+
+  return {
+    assigned: env.assigned.slice(),
+    hash: env.getHash(),
+  };
+}
+
+// A 200 response whose status is not "connected" and has no redirect must not
+// report a successful sign-in.
+async function scenarioSignInStatusError() {
+  const env = makeEnv();
+  vm.runInContext(source, env.sandbox, { filename: "app.js" });
+  await tick();
+  await tick();
+
+  env.setHash("#/plugins/alpha-key");
+  env.fireHash();
+  await tick();
+  const oauthDetail = detail("alpha-key");
+  oauthDetail.auth_methods = ["oauth"];
+  oauthDetail.secret_names = ["core.oauth_client_id"];
+  env.resolveDetail("alpha-key", env.makeResponse(200, oauthDetail));
+  await tick();
+  await tick();
+
+  env.registry["detail-sign-in"].dispatch("click");
+  await tick();
+  env.connectPending[env.pendingConnect("alpha-key")](env.makeResponse(200, Object.assign(
+    detail("alpha-key"),
+    { status: "error", redirect_url: "" }
+  )));
+  await tick();
+  await tick();
+  const queue = env.detailQueue("alpha-key");
+  const refreshed = detail("alpha-key", "error");
+  refreshed.auth_methods = ["oauth"];
+  refreshed.secret_names = ["core.oauth_client_id"];
+  queue[0](env.makeResponse(200, refreshed));
+  await tick();
+  await tick();
+
+  return {
+    assigned: env.assigned.slice(),
+    toast: env.registry["toast"].textContent,
+    button_disabled: env.registry["detail-sign-in"].disabled,
+  };
+}
+
+// The connect helper text distinguishes a stored OAuth client id from none.
+async function scenarioConnectInfo() {
+  const env = makeEnv();
+  vm.runInContext(source, env.sandbox, { filename: "app.js" });
+  await tick();
+  await tick();
+
+  env.setHash("#/plugins/alpha-key");
+  env.fireHash();
+  await tick();
+  const missingDetail = detail("alpha-key");
+  missingDetail.auth_methods = ["oauth"];
+  missingDetail.secret_names = [];
+  env.resolveDetail("alpha-key", env.makeResponse(200, missingDetail));
+  await tick();
+  await tick();
+  env.registry["detail-connect"].dispatch("click");
+  const missing = env.registry["connect-info"].textContent;
+  env.registry["connect-cancel"].dispatch("click");
+  await tick();
+
+  env.setHash("#/plugins/beta-key");
+  env.fireHash();
+  await tick();
+  const apiKeyDetail = detail("beta-key");
+  apiKeyDetail.auth_methods = ["api_key"];
+  env.resolveDetail("beta-key", env.makeResponse(200, apiKeyDetail));
+  await tick();
+  await tick();
+  const apiKeySignInHidden = env.registry["detail-sign-in"].hidden;
+
+  env.setHash("#/plugins/alpha-key");
+  env.fireHash();
+  await tick();
+  const storedDetail = detail("alpha-key");
+  storedDetail.auth_methods = ["oauth"];
+  storedDetail.secret_names = [
+    "core.oauth_client_id",
+    "core.oauth_client_secret",
+  ];
+  env.resolveDetail("alpha-key", env.makeResponse(200, storedDetail));
+  await tick();
+  await tick();
+  const oauthSignInVisible = !env.registry["detail-sign-in"].hidden;
+  env.registry["detail-connect"].dispatch("click");
+  const stored = env.registry["connect-info"].textContent;
+
+  return {
+    missing,
+    stored,
+    api_key_sign_in_hidden: apiKeySignInHidden,
+    oauth_sign_in_visible: oauthSignInVisible,
+  };
+}
+
 const scenarios = {
   race: scenarioRace,
   backup_restore: scenarioBackupRestore,
@@ -720,6 +960,12 @@ const scenarios = {
   return_during_action: scenarioReturnDuringAction,
   opener_after_refresh: scenarioOpenerAfterRefresh,
   oauth_redirect: scenarioOauthRedirect,
+  sign_in_redirect: scenarioSignInRedirect,
+  sign_in_reject_redirect: scenarioSignInRejectRedirect,
+  sign_in_error: scenarioSignInError,
+  sign_in_navigate_away: scenarioSignInNavigateAwayRedirect,
+  sign_in_status_error: scenarioSignInStatusError,
+  connect_info: scenarioConnectInfo,
 };
 
 (scenarios[scenario] || scenarioRace)()
@@ -857,3 +1103,53 @@ def test_backup_and_restore_controls(tmp_path: Path) -> None:
     assert result["restore_posts"] == ["/api/restore?mode=replace&slugs=hello"], result
     assert result["restore_summary"] == "Restored 1, skipped 1, failed 0.", result
     assert result["result_count"] == 2, result
+
+
+def test_sign_in_button_posts_empty_oauth_credentials(tmp_path: Path) -> None:
+    result = _run("sign_in_redirect", tmp_path)
+    assert result["visible"] is True, result
+    assert len(result["connect_posts"]) == 1, result
+    post = result["connect_posts"][0]
+    assert post["url"].endswith("/api/plugins/alpha-key/connect")
+    assert post["body"] == {"mode": "oauth", "credentials": {}}, result
+    assert result["assigned"] == ["https://provider.example/sign-in"], result
+
+
+def test_sign_in_ignores_non_http_redirect_and_refreshes(tmp_path: Path) -> None:
+    result = _run("sign_in_reject_redirect", tmp_path)
+    assert result["assigned"] == [], result
+    assert result["toast"] == "Signed in for alpha-key.", result
+    assert result["detail_status"] == "Connected", result
+
+
+def test_sign_in_error_is_visible_and_reenables_button(tmp_path: Path) -> None:
+    result = _run("sign_in_error", tmp_path)
+    assert result["button_disabled"] is False, result
+    assert result["toast"] == "A client id is required.", result
+    assert result["banner"] == "A client id is required.", result
+    assert result["assigned"] == [], result
+
+
+def test_stale_sign_in_redirect_does_not_navigate(tmp_path: Path) -> None:
+    result = _run("sign_in_navigate_away", tmp_path)
+    assert result["assigned"] == [], result
+    assert result["hash"] == "#/plugins/beta-key", result
+
+
+def test_sign_in_non_connected_status_does_not_claim_success(
+    tmp_path: Path,
+) -> None:
+    result = _run("sign_in_status_error", tmp_path)
+    assert result["assigned"] == [], result
+    assert "Signed in" not in result["toast"], result
+    assert "Sign-in failed" in result["toast"], result
+    assert result["button_disabled"] is False, result
+
+
+def test_connect_info_reflects_stored_credentials(tmp_path: Path) -> None:
+    result = _run("connect_info", tmp_path)
+    assert result["missing"] != result["stored"], result
+    assert "already stored" in result["stored"].lower(), result
+    assert "client id" in result["missing"].lower(), result
+    assert result["api_key_sign_in_hidden"] is True, result
+    assert result["oauth_sign_in_visible"] is True, result

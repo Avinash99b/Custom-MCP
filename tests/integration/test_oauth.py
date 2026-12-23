@@ -609,3 +609,56 @@ async def test_connect_reuses_stored_client_id_and_requires_one_otherwise(
     recorded = provider.requests_for("/authorize")
     assert len(recorded) == 1
     assert recorded[-1].query["client_id"] == provider.client_id
+
+
+async def test_disconnect_keeps_oauth_client_credentials_for_one_click_sign_in(
+    plugin_client: httpx.AsyncClient,
+    redis_async: AsyncRedis,
+    oauth_provider: MockOAuthProvider,
+) -> None:
+    provider = oauth_provider
+    assert (await _import_oauth(plugin_client)).status_code == 201
+    client_secret = "oauth-demo-client-secret-value"
+
+    # First connection supplies the OAuth app credentials and completes sign-in.
+    started = await _connect(
+        plugin_client,
+        client_id=provider.client_id,
+        client_secret=client_secret,
+    )
+    assert started.status_code == 200
+    redirect_url = started.json()["redirect_url"]
+    state = _state_of(redirect_url)
+    authorize = await _authorize(redirect_url)
+    params = _params(authorize.headers["Location"])
+    done = await _callback(plugin_client, code=params["code"], state=state)
+    assert done.headers["location"] == f"/#/plugins/{SLUG}?oauth=success"
+    assert await _stored(redis_async, "secret", "oauth_access_token") is not None
+    assert await _stored(redis_async, "secret", "oauth_refresh_token") is not None
+
+    # Log out: derived session tokens go, OAuth app credentials stay.
+    logout = await plugin_client.post(
+        f"/api/plugins/{SLUG}/disconnect", headers=AUTH
+    )
+    assert logout.status_code == 200
+    assert logout.json()["status"] == "not_connected"
+    assert await _stored(redis_async, "secret", "oauth_access_token") is None
+    assert await _stored(redis_async, "secret", "oauth_refresh_token") is None
+    assert await _stored(redis_async, "secret", "core.oauth_client_id") == provider.client_id
+    assert (
+        await _stored(redis_async, "secret", "core.oauth_client_secret")
+        == client_secret
+    )
+
+    # A one-click Sign In sends no credentials; the stored ones are reused and
+    # the provider accepts the resulting authorize URL.
+    sign_in = await _connect(plugin_client, client_id=None)
+    assert sign_in.status_code == 200
+    body = sign_in.json()
+    assert body["status"] == "oauth_required"
+    sign_in_url = body["redirect_url"]
+    assert isinstance(sign_in_url, str) and sign_in_url
+    authorize_again = await _authorize(sign_in_url)
+    assert authorize_again.status_code == 302
+    latest = provider.requests_for("/authorize")[-1]
+    assert latest.query["client_id"] == provider.client_id

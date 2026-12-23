@@ -151,11 +151,13 @@ name, so `apikey_demo.zip` installs the plugin with slug `apikey-demo`.
 ## 6. Disconnect and observe the status change
 
 1. In the detail, click **Disconnect**.
-   **Expected:** the plugin's disconnect hook runs, its stored secrets are wiped,
-   the connection status resets to **not_connected**, and the selected auth mode
-   clears. The **credential key names** section becomes empty. The summary counts
-   update (the plugin is no longer connected, and if it was showing an `error`
-   status it also leaves the attention count).
+   **Expected:** the plugin's disconnect hook runs, its session secrets are
+   wiped (for an OAuth plugin, `core.oauth_client_id` / `core.oauth_client_secret`
+   are preserved for the next **Sign In**), the connection status resets to
+   **not_connected**, and the selected auth mode clears. For an `api_key` plugin
+   the **credential key names** section becomes empty. The summary counts update
+   (the plugin is no longer connected, and if it was showing an `error` status it
+   also leaves the attention count).
 2. Look at the tool list.
    **Expected:** tools stay listed for a loaded plugin even while it is
    disconnected — `whoami` remains. The credential-gated `fetch_item` disappears

@@ -185,6 +185,12 @@ async def _meta(manager: PluginManager, slug: str = SLUG) -> dict[str, Any]:
     return await manager.read_health(slug)
 
 
+async def _stored_secret(redis_async: AsyncRedis, key: str, slug: str = SLUG) -> Any:
+    raw = await redis_async.get(f"plugin:{slug}:secret:{key}")
+    assert raw is not None
+    return json.loads(raw)
+
+
 # --- state helpers (store-only) ---------------------------------------------
 
 
@@ -385,12 +391,17 @@ async def test_connect_oauth_secret_retained_for_description_redaction(
         assert runtime is not None
         assert CLIENT_SECRET in runtime.retained_secrets
 
-        # ``disconnect`` wipes the stored secret but the plugin cached it in
-        # memory; the post-wipe description must still be redacted.
+        # ``disconnect`` preserves the OAuth app credentials (so a later Sign In
+        # can reuse them) while the derived plugin secret it cached in memory is
+        # still redacted in the post-disconnect description.
         detail = await manager.disconnect(SLUG)
-        assert await redis_async.get(
-            f"plugin:{SLUG}:secret:core.oauth_client_secret"
-        ) is None
+        assert (
+            await _stored_secret(redis_async, "core.oauth_client_id") == CLIENT_ID
+        )
+        assert (
+            await _stored_secret(redis_async, "core.oauth_client_secret")
+            == CLIENT_SECRET
+        )
         assert CLIENT_SECRET not in json.dumps(detail)
         assert detail["tools"][0]["description"] == "uses ***"
 
@@ -576,3 +587,52 @@ async def test_callback_plugin_failure_redirects_failed(
         assert response.headers["location"] == f"/#/plugins/{SLUG}?oauth=failed"
         # The plugin ran (a valid state was consumed) but failed safely.
         assert (await _meta(manager))["status"] == "error"
+
+
+async def test_disconnect_preserves_oauth_app_credentials_and_wipes_tokens(
+    redis_async: AsyncRedis, redis_sync: SyncRedis, tmp_path: Path
+) -> None:
+    async with _full_manager(redis_async, redis_sync, tmp_path) as manager:
+        await manager.connect(
+            SLUG,
+            mode="oauth",
+            credentials={"client_id": CLIENT_ID, "client_secret": CLIENT_SECRET},
+        )
+        # Derived session secrets an OAuth plugin would hold, plus an API key
+        # that must not survive a disconnect.
+        await redis_async.set(
+            f"plugin:{SLUG}:secret:oauth_access_token", json.dumps("access-1")
+        )
+        await redis_async.set(
+            f"plugin:{SLUG}:secret:oauth_refresh_token", json.dumps("refresh-1")
+        )
+        await redis_async.set(
+            f"plugin:{SLUG}:secret:core.api_key", json.dumps("api-key-1")
+        )
+
+        detail = await manager.disconnect(SLUG)
+        assert detail["status"] == "not_connected"
+        assert await redis_async.get(
+            f"plugin:{SLUG}:secret:oauth_access_token"
+        ) is None
+        assert await redis_async.get(
+            f"plugin:{SLUG}:secret:oauth_refresh_token"
+        ) is None
+        assert await redis_async.get(
+            f"plugin:{SLUG}:secret:core.api_key"
+        ) is None
+        # OAuth app registration survives so the next Sign In can reuse it.
+        assert (
+            await _stored_secret(redis_async, "core.oauth_client_id") == CLIENT_ID
+        )
+        assert (
+            await _stored_secret(redis_async, "core.oauth_client_secret")
+            == CLIENT_SECRET
+        )
+
+        # A reconnect with no credentials reuses the stored client id and
+        # returns a provider redirect URL instead of 422.
+        again = await manager.connect(SLUG, mode="oauth", credentials={})
+        assert again["status"] == "oauth_required"
+        assert isinstance(again.get("redirect_url"), str)
+        assert again["redirect_url"].startswith("https://")

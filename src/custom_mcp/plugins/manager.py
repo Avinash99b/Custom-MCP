@@ -57,6 +57,12 @@ logger = get_logger("plugins.manager")
 SLUG_PATTERN = SLUG_RE
 _CORE_PLUGINS_KEY = "core:plugins"
 _OAUTH_STATE_PREFIX = "core:oauth_state:"
+#: OAuth app-registration secrets preserved across ``disconnect`` so a later
+#: sign-in can reuse them instead of asking the owner to re-enter the client
+#: id/secret. Derived session tokens and any API key are still wiped.
+_DISCONNECT_PRESERVED_SECRETS = frozenset(
+    {"core.oauth_client_id", "core.oauth_client_secret"}
+)
 #: OAuth state lifetime (seconds). Kept a module constant, not a new setting.
 _OAUTH_STATE_TTL_SECONDS = 600
 _OAUTH_REDIRECT_INVALID = "The plugin returned an invalid OAuth sign-in URL."
@@ -1011,6 +1017,9 @@ class PluginManager:
             return
 
         try:
+            # Retain pre-connect secrets: a plugin connect() may refresh and
+            # rotate its tokens (the old values must stay redactable).
+            await self.retain_current_secrets(slug)
             result = await self._host.call(runtime, "connect")
             status = result.status if isinstance(result, ConnectResult) else Status.ERROR
         except asyncio.CancelledError:
@@ -1357,6 +1366,9 @@ class PluginManager:
                     await self._host.call(
                         runtime, "on_oauth_credentials_set", client_id, client_secret
                     )
+                # Retain pre-connect secrets: connect() may refresh and rotate
+                # tokens, and the replaced values must stay redactable.
+                await self.retain_current_secrets(slug)
                 result = await self._host.call(runtime, "connect")
             except asyncio.CancelledError:
                 raise
@@ -1656,12 +1668,14 @@ class PluginManager:
             return detail
 
     async def disconnect(self, slug: str) -> dict[str, Any]:
-        """Run ``on_disconnect``, wipe every secret and reset mode/status.
+        """Run ``on_disconnect``, wipe session secrets and reset mode/status.
 
         Uses the same guards as :meth:`connect`. A failing ``on_disconnect`` is
         logged with its safe message and never propagated (and never leaks plugin
-        text); all scoped secrets, including the reserved ``core.`` keys, are
-        deleted before the status is set to ``not_connected``.
+        text). All scoped secrets are deleted, including derived tokens and
+        ``core.api_key``, except the OAuth app-registration keys
+        (``core.oauth_client_id`` and ``core.oauth_client_secret``), which are
+        preserved so a later sign-in can reuse them without re-entry.
         """
         if not is_valid_slug(slug):
             raise PluginConnectError("not_found", "No such plugin.")
@@ -1705,7 +1719,7 @@ class PluginManager:
             if snapshot:
                 self.retain_secrets(slug, snapshot)
 
-            await self._delete_scanned(f"plugin:{slug}:secret:*")
+            await self._delete_secrets_except(slug, _DISCONNECT_PRESERVED_SECRETS)
             runtime.status = Status.NOT_CONNECTED
             await self._set_auth_mode(slug, None)
             await self._persist_status(slug, Status.NOT_CONNECTED)
@@ -2661,6 +2675,19 @@ class PluginManager:
         keys = [key async for key in self._redis.scan_iter(match=pattern)]
         for start in range(0, len(keys), 100):
             batch = keys[start : start + 100]
+            if batch:
+                await self._redis.delete(*batch)
+
+    async def _delete_secrets_except(
+        self, slug: str, keep: frozenset[str]
+    ) -> None:
+        """Delete ``slug``'s scoped secrets except the named credential keys."""
+        prefix = f"plugin:{slug}:secret:"
+        protected = {prefix + name for name in keep}
+        keys = [key async for key in self._redis.scan_iter(match=f"{prefix}*")]
+        victims = [key for key in keys if key not in protected]
+        for start in range(0, len(victims), 100):
+            batch = victims[start : start + 100]
             if batch:
                 await self._redis.delete(*batch)
 

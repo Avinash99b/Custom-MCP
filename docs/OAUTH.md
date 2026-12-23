@@ -62,6 +62,17 @@ single-use (`GETDEL`) and bound to the callback's path slug.
 No credential value, PKCE verifier, authorization code or token appears in any API
 JSON, `tools/list`, redirect URL or persisted log line.
 
+**Disconnect vs. Remove.** Disconnect wipes the derived session tokens (and any
+`core.api_key`) but keeps the OAuth app credentials `core.oauth_client_id` and
+`core.oauth_client_secret`. The dashboard then offers a one-click **Sign In**
+button, and a `POST /api/plugins/{slug}/connect` with
+`{"mode":"oauth","credentials":{}}` reuses them and returns a fresh
+`redirect_url`, so the owner does not re-enter the client id/secret. Only
+**Remove** deletes the app credentials. On connect, a plugin with an expired
+access token and a stored refresh token attempts a refresh; a transient token
+endpoint failure reports `auth_expired` (retried by the health scheduler), while
+a rejected refresh token returns `oauth_required` so the browser sign-in can run.
+
 ## Try it against the local mock provider
 
 `tests/oauth_provider.py` runs a genuine loopback OAuth 2.0 + PKCE server

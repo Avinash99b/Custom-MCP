@@ -389,7 +389,7 @@ per-connection state in `connect()`.
 | `get_oauth_sign_in_url(state)` | During OAuth connect after `connect()` returns `oauth_required` | Absolute `http(s)` URL | 15 s | Store PKCE verifier here. |
 | `on_oauth_result(code, state)` | Public callback after state is consumed | `ConnectResult` | 15 s | State is already validated/consumed by the core. |
 | `on_restore()` | After backup restore, before reconnect | `None` | 15 s | Failure is logged, not fatal. Use for data migrations. |
-| `on_disconnect()` | Owner disconnect, **before** secrets are wiped | `None` | 15 s | Data persists; secrets do not. |
+| `on_disconnect()` | Owner disconnect, **before** secrets are wiped | `None` | 15 s | Data and the core OAuth app credentials persist; derived secrets do not. |
 | `shutdown()` | Host shutdown or plugin removal | `None` | 5 s | Best effort; data checkpoint allowed, secrets are sealed. `on_disconnect` is **not** called on removal. |
 
 ### Connection status state machine
@@ -422,7 +422,10 @@ Important consequences:
 
 1. `on_disconnect()` runs (best effort).
 2. The runtime generation is **sealed** (late worker writes/logs are blocked).
-3. **All secrets are wiped**, including reserved `core.*` secrets.
+3. **Session secrets are wiped**, including `core.api_key`; the OAuth app
+   credentials `core.oauth_client_id` and `core.oauth_client_secret` are
+   preserved so a later sign-in can reuse them (only plugin removal deletes
+   them).
 4. Status becomes `not_connected`; `auth_mode` becomes `null`.
 5. **Data persists.**
 6. Tools are re-listed. Descriptions are redacted against a pre-wipe secret
@@ -576,7 +579,7 @@ Two scoped namespaces per plugin:
 | Namespace | Access | Persists across disconnect | Included in backups |
 | --- | --- | --- | --- |
 | `ctx.storage` (data) | read/write | **yes** | yes, if no TTL |
-| `ctx.secrets` (secrets) | read/write | **no** (wiped) | yes, if no TTL |
+| `ctx.secrets` (secrets) | read/write | **no** (wiped, except core OAuth client id/secret) | yes, if no TTL |
 
 Rules:
 
@@ -1309,7 +1312,7 @@ is the most complete real-world OAuth connector.
 | OAuth redirect is replaced by `status = error` | URL was not absolute `http(s)` or contained a stored secret | Build a clean URL with `urlencode`; never embed credentials. |
 | OAuth callback always `?oauth=failed` | Missing/forged/expired/replayed/slug-mismatched state, or provider error | Restart connect; use `ctx.callback_url` exactly; do not invent state. |
 | OAuth connects but tools stay minimal | Access token not stored, or `list_tools()` failed | Store tokens in `ctx.secrets`; keep `list_tools()` non-raising. |
-| Tokens disappear after disconnect | By design: disconnect wipes all secrets | Reconnect; data persists, secrets do not. |
+| Tokens disappear after disconnect | By design: disconnect wipes derived secrets (OAuth client id/secret are kept for reuse) | Sign in again; data and OAuth app credentials persist, derived tokens do not. |
 | Aided values survive in logs | Redaction only covers current/retained secrets ≥ 6 chars | Never log credentials; remove the log line. |
 | `PermissionError` writing a key | Attempted to write `core.*` | Only the core writes reserved keys; read them instead. |
 | `InvalidValueError` / storage failure | Non-JSON value or > 1 MiB | Store JSON-serializable, smaller values. |

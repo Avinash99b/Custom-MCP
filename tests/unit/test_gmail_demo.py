@@ -288,6 +288,97 @@ def test_connect_with_valid_token_is_connected(example: Any) -> None:
     assert plugin.connect().status is Status.CONNECTED
 
 
+def test_connect_refreshes_an_expired_access_token(
+    example: Any,
+    mock_oauth_provider: MockOAuthProvider,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    _point_at_provider(monkeypatch, mock_oauth_provider)
+    plugin, _, secrets, _ = _make_plugin(
+        example, client_id=mock_oauth_provider.client_id
+    )
+    exchange, _ = _exchange(plugin)
+    assert exchange.status is Status.CONNECTED
+    old_access = secrets.get("gmail_access_token")
+
+    # The access token locally expires while the stored refresh token is valid.
+    secrets.set("gmail_expires_at", time.time() - 1)
+    result = plugin.connect()
+
+    assert result.status is Status.CONNECTED
+    new_access = secrets.get("gmail_access_token")
+    assert new_access != old_access
+    assert new_access in mock_oauth_provider.active_access_tokens
+    assert secrets.get("gmail_expires_at") > time.time()
+
+
+def test_connect_rejected_refresh_requires_sign_in(
+    example: Any, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    plugin, _, secrets, _ = _make_plugin(example, client_id="client-1")
+    secrets.set("gmail_access_token", "old-access")
+    secrets.set("gmail_refresh_token", "revoked-refresh")
+    secrets.set("gmail_expires_at", time.time() - 1)
+    monkeypatch.setattr(
+        example,
+        "_http_request",
+        RecordingHttp(FakeResponse(400, {"error": "invalid_grant"})),
+    )
+    assert plugin.connect().status is Status.OAUTH_REQUIRED
+    # The revoked token material is cleared so later startups do not retry it.
+    assert secrets.get("gmail_access_token") is None
+    assert secrets.get("gmail_refresh_token") is None
+    assert secrets.get("gmail_expires_at") is None
+
+
+def test_refresh_invalid_client_is_not_treated_as_revoked_grant(
+    example: Any, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    plugin, _, secrets, _ = _make_plugin(example, client_id="client-1")
+    secrets.set("gmail_access_token", "old-access")
+    secrets.set("gmail_refresh_token", "refresh-1")
+    secrets.set("gmail_expires_at", time.time() - 1)
+    monkeypatch.setattr(
+        example,
+        "_http_request",
+        RecordingHttp(FakeResponse(401, {"error": "invalid_client"})),
+    )
+    assert plugin.refresh() is Status.ERROR
+    assert plugin.connect().status is Status.ERROR
+    # A client-configuration error does not discard a potentially valid grant.
+    assert secrets.get("gmail_refresh_token") == "refresh-1"
+
+
+def test_refresh_5xx_is_transient_and_connect_reports_auth_expired(
+    example: Any, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    plugin, _, secrets, _ = _make_plugin(example, client_id="client-1")
+    secrets.set("gmail_access_token", "old-access")
+    secrets.set("gmail_refresh_token", "refresh-1")
+    secrets.set("gmail_expires_at", time.time() - 1)
+    monkeypatch.setattr(
+        example,
+        "_http_request",
+        RecordingHttp(FakeResponse(503, {"error": "temporarily_unavailable"})),
+    )
+    assert plugin.refresh() is Status.ERROR
+    assert plugin.connect().status is Status.AUTH_EXPIRED
+    assert secrets.get("gmail_refresh_token") == "refresh-1"
+
+
+def test_connect_transient_refresh_failure_is_auth_expired(
+    example: Any, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    plugin, _, secrets, _ = _make_plugin(example, client_id="client-1")
+    secrets.set("gmail_access_token", "old-access")
+    secrets.set("gmail_refresh_token", "refresh-1")
+    secrets.set("gmail_expires_at", time.time() - 1)
+    monkeypatch.setattr(
+        example, "_http_request", RecordingHttp(exc=requests.Timeout("slow"))
+    )
+    assert plugin.connect().status is Status.AUTH_EXPIRED
+
+
 def test_ping_states(example: Any) -> None:
     plugin, _, _, _ = _make_plugin(example)
     assert plugin.ping() is Status.NOT_CONNECTED

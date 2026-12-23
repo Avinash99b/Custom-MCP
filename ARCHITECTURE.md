@@ -102,7 +102,9 @@ Install reject mode conflicts409. Replace retains old files/state, unloads old,
 loads new, rolls back on load failure, preserves credentials/data/auth mode on
 success, reconnects. Reload re-extracts stored package. Remove unmounts, shutdowns
 (not on_disconnect), deletes only target code/state/logs/registry. Disconnect
-calls on_disconnect, wipes all secrets, sets not_connected and auth_mode=null.
+calls on_disconnect, wipes session secrets (preserving `core.oauth_client_id`
+and `core.oauth_client_secret` so a later OAuth Sign In reuses them), sets
+not_connected and auth_mode=null.
 Lifecycle operations serialize. Tools/pings use semaphore, not lifecycle lock.
 
 FastMCP adapter must preserve raw inputSchema exactly, validate arguments
