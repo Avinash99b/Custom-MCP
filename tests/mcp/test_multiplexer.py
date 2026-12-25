@@ -694,3 +694,58 @@ async def test_shutdown_retires_multiplexer_owner_task() -> None:
     await router.shutdown()
     assert task.done() is True
     assert router.multiplexer_task is None
+
+
+async def test_search_tolerates_natural_language_filler_tokens() -> None:
+    host = _StubHost()
+    router = MCPRouter(cast("PluginHost", host))
+    await router.mount(
+        _runtime(
+            [
+                Tool(
+                    name="list_messages",
+                    description=(
+                        "List message ids in the mailbox/inbox matching an "
+                        "optional Gmail search query."
+                    ),
+                    input_schema={
+                        "type": "object",
+                        "properties": {"q": {"type": "string"}},
+                    },
+                ),
+                Tool(
+                    name="list_labels",
+                    description="List the mailbox labels.",
+                    input_schema=EMPTY_SCHEMA,
+                ),
+            ],
+            slug="gmail",
+        )
+    )
+    await router.mount(
+        _runtime(
+            [
+                Tool(
+                    name="search_issues",
+                    description="Search repository issues.",
+                    input_schema=EMPTY_SCHEMA,
+                )
+            ],
+            slug="github",
+        )
+    )
+    app = _app(router)
+    async with _wire(app, "/mcp/") as session:
+        await session.initialize()
+        result = await session.call_tool(
+            "search_tool",
+            {"query": "gmail list messages inbox search", "page_size": 30},
+        )
+
+    assert result.isError is False
+    payload = result.structuredContent
+    assert payload is not None
+    names = [hit["name"] for hit in payload["tools"]]
+    assert names[0] == "gmail.list_messages"
+    assert "github.search_issues" not in names
+    assert payload["total"] >= 1

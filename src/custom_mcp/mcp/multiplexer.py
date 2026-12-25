@@ -225,7 +225,14 @@ def _field_score(field: str, token: str) -> float:
 
 
 def _entry_score(entry: CatalogEntry, tokens: Sequence[str]) -> float:
-    """Total relevance of one tool for all query tokens; 0 if any token misses."""
+    """Total relevance of one tool across query tokens; 0 when none match.
+
+    Natural-language agent queries often contain extra words that do not
+    appear verbatim in a tool schema (for example "inbox" when the tool only
+    says "Gmail search query"). Requiring every token to match used to drop
+    otherwise obvious tools entirely, so unmatched tokens are ignored while
+    matched tokens contribute their best field score and rank the result.
+    """
     fields = [
         entry.tool.name,
         f"{entry.slug}.{entry.tool.name}",
@@ -242,9 +249,8 @@ def _entry_score(entry: CatalogEntry, tokens: Sequence[str]) -> float:
             best = max(best, _field_score(field, token))
             if best >= 0.9:
                 break
-        if best <= 0.0:
-            return 0.0
-        total += best
+        if best > 0.0:
+            total += best
     return total
 
 
@@ -277,6 +283,15 @@ def _search_payload(
         else:
             score = 0.0
         matches.append((score, entry))
+    if tokens and matches:
+        # Keep the best matches while allowing weaker related tools that still
+        # matched several query terms; this avoids flooding results with tools
+        # that matched only a generic filler word.
+        best_score = max(score for score, _entry in matches)
+        floor = best_score * 0.35
+        matches = [
+            (score, entry) for score, entry in matches if score >= floor
+        ]
     matches.sort(key=lambda item: (-item[0], item[1].slug, item[1].tool.name))
 
     total = len(matches)

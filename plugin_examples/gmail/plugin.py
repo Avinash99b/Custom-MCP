@@ -280,7 +280,8 @@ class GmailPlugin(MCPPlugin):
             Tool(
                 name="list_messages",
                 description=(
-                    "List message ids matching an optional Gmail search query."
+                    "List message ids in the mailbox/inbox matching an optional "
+                    "Gmail search query."
                 ),
                 input_schema=_list_messages_schema(),
             ),
