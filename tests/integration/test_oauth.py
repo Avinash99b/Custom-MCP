@@ -30,7 +30,7 @@ import requests
 from mcp.client.streamable_http import streamablehttp_client
 from starlette.applications import Starlette
 
-from custom_mcp.storage.redis_client import AsyncRedis
+from custom_mcp.storage.state import AsyncStateStore
 from mcp import ClientSession
 from tests.helpers import TEST_BASE_URL, TEST_SECRET, build_hello_zip, build_plugin_zip
 from tests.oauth_provider import MockOAuthProvider, s256
@@ -224,15 +224,15 @@ async def _start_oauth(
     return redirect_url
 
 
-async def _meta(redis_async: AsyncRedis, slug: str = SLUG) -> dict[str, Any]:
-    raw = await redis_async.get(f"core:plugin:{slug}:meta")
+async def _meta(state_async: AsyncStateStore, slug: str = SLUG) -> dict[str, Any]:
+    raw = await state_async.get(f"core:plugin:{slug}:meta")
     return json.loads(raw or "{}")
 
 
 async def _stored(
-    redis_async: AsyncRedis, namespace: str, key: str, slug: str = SLUG
+    state_async: AsyncStateStore, namespace: str, key: str, slug: str = SLUG
 ) -> Any:
-    raw = await redis_async.get(f"plugin:{slug}:{namespace}:{key}")
+    raw = await state_async.get(f"plugin:{slug}:{namespace}:{key}")
     return json.loads(raw) if raw is not None else None
 
 
@@ -242,7 +242,7 @@ async def _stored(
 async def test_full_pkce_happy_path_connects_lists_me_and_leaks_nothing(
     plugin_client: httpx.AsyncClient,
     app: Starlette,
-    redis_async: AsyncRedis,
+    state_async: AsyncStateStore,
     oauth_provider: MockOAuthProvider,
 ) -> None:
     provider = oauth_provider
@@ -265,12 +265,12 @@ async def test_full_pkce_happy_path_connects_lists_me_and_leaks_nothing(
     redirect_url = body["redirect_url"]
     assert redirect_url.startswith(provider.base_url + "/authorize")
     state = _state_of(redirect_url)
-    assert await redis_async.get(f"{STATE_PREFIX}{state}") is not None
+    assert await state_async.get(f"{STATE_PREFIX}{state}") is not None
 
     # The plugin stored the PKCE verifier under data ``pkce:{state}`` (TTL 600).
-    verifier = await _stored(redis_async, "data", f"pkce:{state}")
+    verifier = await _stored(state_async, "data", f"pkce:{state}")
     assert isinstance(verifier, str) and 43 <= len(verifier) <= 128
-    assert await redis_async.ttl(f"plugin:{SLUG}:data:pkce:{state}") in range(1, 601)
+    assert await state_async.ttl(f"plugin:{SLUG}:data:pkce:{state}") in range(1, 601)
 
     # Fetch the sign-in URL from the real provider and follow its 302 by hand.
     authorize = await _authorize(redirect_url)
@@ -310,14 +310,14 @@ async def test_full_pkce_happy_path_connects_lists_me_and_leaks_nothing(
     assert s256(form["code_verifier"]) == query["code_challenge"]
 
     # The single-use state and the PKCE verifier are both consumed.
-    assert await redis_async.get(f"{STATE_PREFIX}{state}") is None
-    assert await redis_async.get(f"plugin:{SLUG}:data:pkce:{state}") is None
+    assert await state_async.get(f"{STATE_PREFIX}{state}") is None
+    assert await state_async.get(f"plugin:{SLUG}:data:pkce:{state}") is None
 
     # The live MCP wire now lists the token-gated ``me`` tool.
     assert await _wire_tool_names(app) == {"whoami", "me"}
 
-    access = await _stored(redis_async, "secret", "oauth_access_token")
-    refresh = await _stored(redis_async, "secret", "oauth_refresh_token")
+    access = await _stored(state_async, "secret", "oauth_access_token")
+    refresh = await _stored(state_async, "secret", "oauth_refresh_token")
     assert access in provider.active_access_tokens
     assert refresh in provider.active_refresh_tokens
 
@@ -338,7 +338,7 @@ async def test_full_pkce_happy_path_connects_lists_me_and_leaks_nothing(
 
 async def test_callback_state_is_single_use(
     plugin_client: httpx.AsyncClient,
-    redis_async: AsyncRedis,
+    state_async: AsyncStateStore,
     oauth_provider: MockOAuthProvider,
 ) -> None:
     provider = oauth_provider
@@ -350,7 +350,7 @@ async def test_callback_state_is_single_use(
 
     first = await _callback(plugin_client, code=params["code"], state=state)
     assert first.headers["location"] == f"/#/plugins/{SLUG}?oauth=success"
-    connected = await _meta(redis_async)
+    connected = await _meta(state_async)
     assert connected["status"] == "connected"
     assert connected["auth_mode"] == "oauth"
     assert len(provider.requests_for("/token")) == 1
@@ -359,7 +359,7 @@ async def test_callback_state_is_single_use(
     replay = await _callback(plugin_client, code=params["code"], state=state)
     assert replay.status_code == 303
     assert replay.headers["location"] == f"/#/plugins/{SLUG}?oauth=failed"
-    assert await _meta(redis_async) == connected
+    assert await _meta(state_async) == connected
     assert len(provider.requests_for("/token")) == 1
 
 
@@ -368,13 +368,13 @@ async def test_callback_state_is_single_use(
 
 async def test_forged_state_never_calls_the_provider_or_mutates_status(
     plugin_client: httpx.AsyncClient,
-    redis_async: AsyncRedis,
+    state_async: AsyncStateStore,
     oauth_provider: MockOAuthProvider,
 ) -> None:
     provider = oauth_provider
     assert (await _import_oauth(plugin_client)).status_code == 201
     await _start_oauth(plugin_client, provider)
-    before = await _meta(redis_async)
+    before = await _meta(state_async)
     assert before["status"] == "oauth_required"
 
     forged = await _callback(
@@ -382,7 +382,7 @@ async def test_forged_state_never_calls_the_provider_or_mutates_status(
     )
     assert forged.status_code == 303
     assert forged.headers["location"] == f"/#/plugins/{SLUG}?oauth=failed"
-    assert await _meta(redis_async) == before
+    assert await _meta(state_async) == before
     assert provider.requests_for("/token") == []
 
 
@@ -392,16 +392,16 @@ async def test_forged_state_never_calls_the_provider_or_mutates_status(
 async def test_state_is_bound_to_the_callback_slug(
     plugin_client: httpx.AsyncClient,
     app: Starlette,
-    redis_async: AsyncRedis,
+    state_async: AsyncStateStore,
 ) -> None:
     assert (await _import_oauth(plugin_client)).status_code == 201
     assert (await _import_hello(plugin_client)).status_code == 201
-    assert (await _meta(redis_async, OTHER_SLUG))["status"] == "connected"
+    assert (await _meta(state_async, OTHER_SLUG))["status"] == "connected"
 
     # A state minted for ``oauth-demo`` ...
     manager = app.state.plugin_manager
     state = await manager.create_oauth_state(SLUG)
-    assert await redis_async.get(f"{STATE_PREFIX}{state}") is not None
+    assert await state_async.get(f"{STATE_PREFIX}{state}") is not None
 
     # ... presented to the *other* plugin's callback cannot connect it.
     response = await plugin_client.get(
@@ -414,9 +414,9 @@ async def test_state_is_bound_to_the_callback_slug(
 
     # The mismatch is still single-use (the state is spent) and neither slug's
     # stored status changed.
-    assert await redis_async.get(f"{STATE_PREFIX}{state}") is None
-    assert (await _meta(redis_async, SLUG))["status"] == "not_connected"
-    assert (await _meta(redis_async, OTHER_SLUG))["status"] == "connected"
+    assert await state_async.get(f"{STATE_PREFIX}{state}") is None
+    assert (await _meta(state_async, SLUG))["status"] == "not_connected"
+    assert (await _meta(state_async, OTHER_SLUG))["status"] == "connected"
 
 
 # --- 5. expiry --------------------------------------------------------------
@@ -424,23 +424,23 @@ async def test_state_is_bound_to_the_callback_slug(
 
 async def test_expired_or_deleted_state_fails_without_mutation(
     plugin_client: httpx.AsyncClient,
-    redis_async: AsyncRedis,
+    state_async: AsyncStateStore,
     oauth_provider: MockOAuthProvider,
 ) -> None:
     provider = oauth_provider
     assert (await _import_oauth(plugin_client)).status_code == 201
     redirect_url = await _start_oauth(plugin_client, provider)
     state = _state_of(redirect_url)
-    before = await _meta(redis_async)
+    before = await _meta(state_async)
     assert before["status"] == "oauth_required"
 
     # Simulate the EX 600 TTL elapsing by removing the state key outright.
-    assert await redis_async.delete(f"{STATE_PREFIX}{state}") == 1
+    assert await state_async.delete(f"{STATE_PREFIX}{state}") == 1
 
     response = await _callback(plugin_client, code="any-code", state=state)
     assert response.status_code == 303
     assert response.headers["location"] == f"/#/plugins/{SLUG}?oauth=failed"
-    assert await _meta(redis_async) == before
+    assert await _meta(state_async) == before
     assert provider.requests_for("/token") == []
 
 
@@ -449,14 +449,14 @@ async def test_expired_or_deleted_state_fails_without_mutation(
 
 async def test_provider_error_requires_a_valid_state(
     plugin_client: httpx.AsyncClient,
-    redis_async: AsyncRedis,
+    state_async: AsyncStateStore,
     oauth_provider: MockOAuthProvider,
 ) -> None:
     provider = oauth_provider
     provider.force_authorize_error = True
     assert (await _import_oauth(plugin_client)).status_code == 201
     redirect_url = await _start_oauth(plugin_client, provider)
-    before = await _meta(redis_async)
+    before = await _meta(state_async)
     assert before["status"] == "oauth_required"
 
     authorize = await _authorize(redirect_url)
@@ -474,9 +474,9 @@ async def test_provider_error_requires_a_valid_state(
     assert valid.status_code == 303
     assert valid.headers["location"] == f"/#/plugins/{SLUG}?oauth=failed"
     assert "access_denied" not in valid.headers["location"]
-    assert await _meta(redis_async) == before
+    assert await _meta(state_async) == before
     assert provider.requests_for("/token") == []
-    assert await redis_async.get(f"{STATE_PREFIX}{params['state']}") is None
+    assert await state_async.get(f"{STATE_PREFIX}{params['state']}") is None
 
     # The same error with a forged state also fails without mutation.
     forged = await _callback(
@@ -484,7 +484,7 @@ async def test_provider_error_requires_a_valid_state(
     )
     assert forged.status_code == 303
     assert forged.headers["location"] == f"/#/plugins/{SLUG}?oauth=failed"
-    assert await _meta(redis_async) == before
+    assert await _meta(state_async) == before
     assert provider.requests_for("/token") == []
 
 
@@ -529,7 +529,7 @@ async def test_unknown_slug_callback_is_404(plugin_client: httpx.AsyncClient) ->
 async def test_health_scheduler_refresh_rotates_tokens(
     plugin_client: httpx.AsyncClient,
     app: Starlette,
-    redis_async: AsyncRedis,
+    state_async: AsyncStateStore,
     oauth_provider: MockOAuthProvider,
 ) -> None:
     provider = oauth_provider
@@ -541,14 +541,14 @@ async def test_health_scheduler_refresh_rotates_tokens(
     done = await _callback(plugin_client, code=params["code"], state=state)
     assert done.headers["location"] == f"/#/plugins/{SLUG}?oauth=success"
 
-    refresh_before = await _stored(redis_async, "secret", "oauth_refresh_token")
-    access_before = await _stored(redis_async, "secret", "oauth_access_token")
+    refresh_before = await _stored(state_async, "secret", "oauth_refresh_token")
+    access_before = await _stored(state_async, "secret", "oauth_access_token")
     assert refresh_before in provider.active_refresh_tokens
     assert len(provider.requests_for("/token")) == 1
 
     # Make the access token stale so the next ping observes ``auth_expired`` and
     # drives ``refresh`` under the scheduler's lifecycle lock.
-    await redis_async.set(
+    await state_async.set(
         f"plugin:{SLUG}:secret:oauth_expires_at", json.dumps(time.time() - 10)
     )
 
@@ -563,8 +563,8 @@ async def test_health_scheduler_refresh_rotates_tokens(
     assert token_requests[1].form["grant_type"] == "refresh_token"
     assert token_requests[1].form["refresh_token"] == refresh_before
 
-    refresh_after = await _stored(redis_async, "secret", "oauth_refresh_token")
-    access_after = await _stored(redis_async, "secret", "oauth_access_token")
+    refresh_after = await _stored(state_async, "secret", "oauth_refresh_token")
+    access_after = await _stored(state_async, "secret", "oauth_access_token")
     assert refresh_after != refresh_before
     assert access_after != access_before
     assert refresh_after in provider.active_refresh_tokens
@@ -577,7 +577,7 @@ async def test_health_scheduler_refresh_rotates_tokens(
 
 async def test_connect_reuses_stored_client_id_and_requires_one_otherwise(
     plugin_client: httpx.AsyncClient,
-    redis_async: AsyncRedis,
+    state_async: AsyncStateStore,
     oauth_provider: MockOAuthProvider,
 ) -> None:
     provider = oauth_provider
@@ -587,16 +587,16 @@ async def test_connect_reuses_stored_client_id_and_requires_one_otherwise(
     rejected = await _connect(plugin_client, client_id=None)
     assert rejected.status_code == 422
     assert rejected.json()["error"]["code"] == "invalid_request"
-    assert await redis_async.get(
+    assert await state_async.get(
         f"plugin:{SLUG}:secret:core.oauth_client_id"
     ) is None
-    assert [key async for key in redis_async.scan_iter(match=f"{STATE_PREFIX}*")] == []
+    assert [key async for key in state_async.scan_iter(match=f"{STATE_PREFIX}*")] == []
 
     # A first connect stores the client id.
     first = await _connect(plugin_client, client_id=provider.client_id)
     assert first.status_code == 200
     assert first.json()["status"] == "oauth_required"
-    assert await _stored(redis_async, "secret", "core.oauth_client_id") == provider.client_id
+    assert await _stored(state_async, "secret", "core.oauth_client_id") == provider.client_id
 
     # A second connect omits the client id: the stored one is reused and the
     # provider accepts the authorize request built from it.
@@ -613,7 +613,7 @@ async def test_connect_reuses_stored_client_id_and_requires_one_otherwise(
 
 async def test_disconnect_keeps_oauth_client_credentials_for_one_click_sign_in(
     plugin_client: httpx.AsyncClient,
-    redis_async: AsyncRedis,
+    state_async: AsyncStateStore,
     oauth_provider: MockOAuthProvider,
 ) -> None:
     provider = oauth_provider
@@ -633,8 +633,8 @@ async def test_disconnect_keeps_oauth_client_credentials_for_one_click_sign_in(
     params = _params(authorize.headers["Location"])
     done = await _callback(plugin_client, code=params["code"], state=state)
     assert done.headers["location"] == f"/#/plugins/{SLUG}?oauth=success"
-    assert await _stored(redis_async, "secret", "oauth_access_token") is not None
-    assert await _stored(redis_async, "secret", "oauth_refresh_token") is not None
+    assert await _stored(state_async, "secret", "oauth_access_token") is not None
+    assert await _stored(state_async, "secret", "oauth_refresh_token") is not None
 
     # Log out: derived session tokens go, OAuth app credentials stay.
     logout = await plugin_client.post(
@@ -642,11 +642,11 @@ async def test_disconnect_keeps_oauth_client_credentials_for_one_click_sign_in(
     )
     assert logout.status_code == 200
     assert logout.json()["status"] == "not_connected"
-    assert await _stored(redis_async, "secret", "oauth_access_token") is None
-    assert await _stored(redis_async, "secret", "oauth_refresh_token") is None
-    assert await _stored(redis_async, "secret", "core.oauth_client_id") == provider.client_id
+    assert await _stored(state_async, "secret", "oauth_access_token") is None
+    assert await _stored(state_async, "secret", "oauth_refresh_token") is None
+    assert await _stored(state_async, "secret", "core.oauth_client_id") == provider.client_id
     assert (
-        await _stored(redis_async, "secret", "core.oauth_client_secret")
+        await _stored(state_async, "secret", "core.oauth_client_secret")
         == client_secret
     )
 

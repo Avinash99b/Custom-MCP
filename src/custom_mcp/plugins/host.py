@@ -15,8 +15,10 @@ from __future__ import annotations
 import asyncio
 import concurrent.futures
 import contextlib
+import contextvars
 import json
 import re
+import time
 from collections.abc import Awaitable, Callable
 from dataclasses import dataclass
 from typing import Any, Literal
@@ -38,7 +40,20 @@ from mcp_plugin_sdk import (
 logger = get_logger("plugins.host")
 
 LogCallback = Callable[[str, str, str], Awaitable[None]]
-CallKind = Literal["timeout", "exception", "plugin_overloaded", "malformed_return"]
+CallKind = Literal["timeout", "exception", "plugin_overloaded", "malformed_return", "busy"]
+
+_SCRIPT_CALL: contextvars.ContextVar[bool] = contextvars.ContextVar(
+    "custom_mcp_script_call", default=False
+)
+
+
+@contextlib.contextmanager
+def script_call_scope() -> Any:
+    token = _SCRIPT_CALL.set(True)
+    try:
+        yield
+    finally:
+        _SCRIPT_CALL.reset(token)
 
 TOOL_NAME_RE = re.compile(r"[a-zA-Z0-9_-]{1,64}")
 _HOOK_METHODS = frozenset(
@@ -276,6 +291,9 @@ class PluginHost:
         shutdown_timeout: float = 5.0,
         log: LogCallback | None = None,
         executor: concurrent.futures.ThreadPoolExecutor | None = None,
+        max_tool_calls: int = 16,
+        tool_queue_max: int = 8,
+        tool_queue_wait_seconds: float = 10.0,
     ) -> None:
         if worker_threads < 1 or per_plugin_concurrency < 1:
             raise ValueError("worker_threads and per_plugin_concurrency must be positive")
@@ -296,6 +314,22 @@ class PluginHost:
         # counting against replacement/reload calls until they actually finish.
         self._leaked_by_slug: dict[str, int] = {}
         self._idle_events: dict[str, asyncio.Event] = {}
+        self._max_tool_calls = max(1, max_tool_calls)
+        self._tool_queue_max = max(0, tool_queue_max)
+        self._tool_queue_wait = max(0.1, tool_queue_wait_seconds)
+        self._global_running = 0
+        self._global_waiting = 0
+        self._global_cond: asyncio.Condition | None = None
+        self._memory_check: Callable[[], bool] | None = None
+        self._relieve_memory: Callable[[], Awaitable[Any]] | None = None
+
+    def set_memory_guard(
+        self,
+        check: Callable[[], bool],
+        relieve: Callable[[], Awaitable[Any]],
+    ) -> None:
+        self._memory_check = check
+        self._relieve_memory = relieve
 
     @property
     def shutdown_timeout(self) -> float:
@@ -452,6 +486,113 @@ class PluginHost:
         method_label: str,
         permit: WritePermit | None = None,
     ) -> Any:
+        runtime.active_calls += 1
+        runtime.last_used = time.monotonic()
+        try:
+            return await self._run_with_limits(
+                runtime,
+                worker,
+                *args,
+                timeout=timeout,
+                method_label=method_label,
+                permit=permit,
+            )
+        finally:
+            runtime.active_calls = max(0, runtime.active_calls - 1)
+            runtime.last_used = time.monotonic()
+
+    async def _acquire_global_slot(self, timeout: float) -> bool:  # noqa: ASYNC109 - per-call admission deadline
+        if _SCRIPT_CALL.get():
+            return True
+        cond = self._global_cond
+        if cond is None:
+            cond = asyncio.Condition()
+            self._global_cond = cond
+        async with cond:
+            if self._global_running < self._max_tool_calls:
+                self._global_running += 1
+                return True
+            if self._global_waiting >= self._tool_queue_max:
+                return False
+            self._global_waiting += 1
+            try:
+                await asyncio.wait_for(
+                    cond.wait_for(
+                        lambda: self._global_running < self._max_tool_calls
+                    ),
+                    timeout=min(timeout, self._tool_queue_wait),
+                )
+            except TimeoutError:
+                return False
+            finally:
+                self._global_waiting -= 1
+            if self._global_running >= self._max_tool_calls:
+                return False
+            self._global_running += 1
+            return True
+
+    async def _release_global_slot(self) -> None:
+        if _SCRIPT_CALL.get():
+            return
+        cond = self._global_cond
+        if cond is None:
+            return
+        async with cond:
+            self._global_running = max(0, self._global_running - 1)
+            cond.notify_all()
+
+    async def _run_with_limits(
+        self,
+        runtime: PluginRuntime,
+        worker: Callable[..., Any],
+        *args: Any,
+        timeout: float,  # noqa: ASYNC109 - intentional per-call execution bound
+        method_label: str,
+        permit: WritePermit | None = None,
+    ) -> Any:
+        is_tool = method_label == "invoke_tool"
+        global_slot = False
+        if is_tool:
+            if self._memory_check is not None and self._memory_check():
+                if self._relieve_memory is not None:
+                    with contextlib.suppress(Exception):
+                        await self._relieve_memory()
+                if self._memory_check():
+                    raise PluginCallError(
+                        "busy",
+                        "Server is busy; try again later.",
+                        detail_log="memory soft limit exceeded",
+                    )
+            global_slot = await self._acquire_global_slot(timeout)
+            if not global_slot:
+                await self._report_overloaded(runtime, method_label)
+                raise PluginCallError(
+                    "busy",
+                    "Server is busy; try again later.",
+                    detail_log="tool queue full or wait expired",
+                )
+        try:
+            return await self._run_unchecked(
+                runtime,
+                worker,
+                *args,
+                timeout=timeout,
+                method_label=method_label,
+                permit=permit,
+            )
+        finally:
+            if global_slot:
+                await self._release_global_slot()
+
+    async def _run_unchecked(
+        self,
+        runtime: PluginRuntime,
+        worker: Callable[..., Any],
+        *args: Any,
+        timeout: float,  # noqa: ASYNC109 - intentional per-call execution bound
+        method_label: str,
+        permit: WritePermit | None = None,
+    ) -> Any:
         loop = asyncio.get_running_loop()
         deadline = loop.time() + timeout
         if self._sync_runtime_leaks(runtime) >= self._per_plugin_concurrency:
@@ -489,7 +630,8 @@ class PluginHost:
             )
 
         try:
-            concurrent_future = self._executor.submit(worker, *args)
+            copied = contextvars.copy_context()
+            concurrent_future = self._executor.submit(copied.run, worker, *args)
         except Exception:
             runtime.sem.release()
             raise PluginCallError(
@@ -659,4 +801,5 @@ __all__ = [
     "LogCallback",
     "PluginCallError",
     "PluginHost",
+    "script_call_scope",
 ]

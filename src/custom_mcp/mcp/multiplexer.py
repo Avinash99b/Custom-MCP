@@ -37,6 +37,8 @@ from fastmcp.tools.tool import ToolResult
 from jsonschema import Draft202012Validator
 from pydantic import PrivateAttr
 
+from custom_mcp.account_tools import AccountCallError, resolve_account_and_arguments
+from custom_mcp.accounts import account_context
 from custom_mcp.logging import get_logger
 from custom_mcp.mcp.adapter import (
     _RETRYABLE_HOST_KINDS,
@@ -175,6 +177,8 @@ RUN_SCRIPT_DESCRIPTION = (
 
 #: Captures a slug's current secret strings for one tool run.
 SecretsForSlug = Callable[[str], Awaitable[tuple[str, ...]]]
+EnsureLoaded = Callable[[str], Awaitable[PluginRuntime | None]]
+MemoryGuard = Callable[[], Awaitable[bool]]
 
 
 @dataclass(frozen=True, slots=True)
@@ -426,6 +430,8 @@ def build_multiplexer_app(
     name: str = "custom-mcp",
     results: ResultStore | None = None,
     limits: ScriptLimits | None = None,
+    ensure_loaded: EnsureLoaded | None = None,
+    memory_guard: MemoryGuard | None = None,
 ) -> StarletteWithLifespan:
     """Build the streamable-HTTP app exposing the root meta-tools."""
     search_validator = Draft202012Validator(SEARCH_SCHEMA)
@@ -450,8 +456,20 @@ def build_multiplexer_app(
                 f"{exc.message}",
             ) from None
 
+        runtime = target.runtime
+        base = runtime.base_tool(target.tool.name)
+        base_schema = base.input_schema if base is not None else target.tool.input_schema
+        try:
+            cleaned_arguments, account_id = resolve_account_and_arguments(
+                target.tool.name,
+                base_schema,
+                resolved_arguments,
+                runtime.accounts,
+            )
+        except AccountCallError as exc:
+            raise DispatchError(exc.code, exc.message) from None
         schema_error = _first_argument_error(
-            Draft202012Validator(target.tool.input_schema), resolved_arguments
+            Draft202012Validator(base_schema), cleaned_arguments
         )
         if schema_error is not None:
             raise DispatchError(
@@ -461,7 +479,13 @@ def build_multiplexer_app(
                 ),
             )
 
-        if target.runtime.status is Status.NOT_CONNECTED:
+        status = runtime.status_for(account_id)
+        if runtime.instance is None and ensure_loaded is not None:
+            loaded = await ensure_loaded(target.slug)
+            if loaded is not None:
+                runtime = loaded
+                status = runtime.status_for(account_id)
+        if status is Status.NOT_CONNECTED:
             raise DispatchError(
                 _NOT_CONNECTED,
                 f"Plugin '{target.slug}' is not connected. "
@@ -477,9 +501,10 @@ def build_multiplexer_app(
                 else None
             )
             try:
-                result = await host.call(
-                    target.runtime, "invoke_tool", target.tool.name, resolved_arguments
-                )
+                with account_context(account_id):
+                    result = await host.call(
+                        runtime, "invoke_tool", target.tool.name, cleaned_arguments
+                    )
             except PluginCallError as exc:
                 message = _redact_message(
                     exc.safe_message, captured=captured, redact=redact
@@ -516,7 +541,17 @@ def build_multiplexer_app(
             raise DispatchError(_INTERNAL_ERROR, _INTERNAL_MESSAGE)
         raise DispatchError(failure.code, message, retryable=failure.retryable)
 
-    engine = ScriptEngine(dispatch=dispatch, results=results, limits=limits)
+    async def _before_script() -> bool:
+        if memory_guard is None:
+            return True
+        return await memory_guard()
+
+    engine = ScriptEngine(
+        dispatch=dispatch,
+        results=results,
+        limits=limits,
+        before_run=_before_script,
+    )
 
     async def _search(arguments: dict[str, Any]) -> ToolResult:
         error = _first_argument_error(search_validator, arguments)

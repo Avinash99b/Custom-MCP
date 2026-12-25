@@ -22,7 +22,7 @@ from starlette.applications import Starlette
 
 from custom_mcp.config import Settings
 from custom_mcp.main import create_app
-from custom_mcp.storage.redis_client import AsyncRedis, SyncRedis
+from custom_mcp.storage.state import AsyncStateStore, StateStore
 from mcp import ClientSession
 from tests.helpers import TEST_BASE_URL, TEST_SECRET, build_plugin_zip
 
@@ -182,7 +182,7 @@ async def _wire_tool_names(app: Starlette) -> set[str]:
 
 
 async def test_connect_api_key_persists_swaps_and_wire(
-    plugin_client: httpx.AsyncClient, app: Starlette, redis_async: AsyncRedis
+    plugin_client: httpx.AsyncClient, app: Starlette, state_async: AsyncStateStore
 ) -> None:
     imported = await _import_api_key(plugin_client)
     assert imported.status_code == 201
@@ -210,14 +210,14 @@ async def test_connect_api_key_persists_swaps_and_wire(
     assert body["status"] == "connected"
     assert {tool["name"] for tool in body["tools"]} == {"whoami", "secret"}
 
-    meta = json.loads(await redis_async.get(META_KEY) or "{}")
+    meta = json.loads(await state_async.get(META_KEY) or "{}")
     assert meta["auth_mode"] == "api_key"
     assert meta["status"] == "connected"
     assert meta["version"] == "1.0.0"
 
     # The hook ran *after* the core stored the credential in the reserved key.
     assert module.KEY_AT_HOOK == ["match"]
-    assert await redis_async.get("plugin:apikey:secret:core.api_key") == json.dumps(
+    assert await state_async.get("plugin:apikey:secret:core.api_key") == json.dumps(
         API_KEY
     )
 
@@ -292,7 +292,7 @@ async def test_connect_unknown_slug_is_404(
 async def test_disconnect_wipes_secrets_and_resets(
     plugin_client: httpx.AsyncClient,
     app: Starlette,
-    redis_async: AsyncRedis,
+    state_async: AsyncStateStore,
     json_logs: Any,
 ) -> None:
     assert (await _import_api_key(plugin_client)).status_code == 201
@@ -301,7 +301,7 @@ async def test_disconnect_wipes_secrets_and_resets(
         payload={"mode": "api_key", "credentials": {"api_key": API_KEY}},
     )
     assert connected.status_code == 200
-    await redis_async.set("plugin:apikey:secret:token", json.dumps(EXTRA_SECRET))
+    await state_async.set("plugin:apikey:secret:token", json.dumps(EXTRA_SECRET))
 
     module = sys.modules["mcp_plugin_apikey.plugin"]
     assert module.DISCONNECTED == []
@@ -315,15 +315,15 @@ async def test_disconnect_wipes_secrets_and_resets(
     assert body["status"] == "not_connected"
     assert [tool["name"] for tool in body["tools"]] == ["whoami"]
 
-    meta = json.loads(await redis_async.get(META_KEY) or "{}")
+    meta = json.loads(await state_async.get(META_KEY) or "{}")
     assert meta["auth_mode"] is None
     assert meta["status"] == "not_connected"
 
     # Every secret, including the reserved core key, is gone.
-    assert await redis_async.get("plugin:apikey:secret:core.api_key") is None
-    assert await redis_async.get("plugin:apikey:secret:token") is None
+    assert await state_async.get("plugin:apikey:secret:core.api_key") is None
+    assert await state_async.get("plugin:apikey:secret:token") is None
     remaining = [
-        key async for key in redis_async.scan_iter(match="plugin:apikey:secret:*")
+        key async for key in state_async.scan_iter(match="plugin:apikey:secret:*")
     ]
     assert remaining == []
 
@@ -343,13 +343,13 @@ async def test_disconnect_wipes_secrets_and_resets(
 
 
 async def test_connect_and_disconnect_not_loaded_is_409(
-    settings: Settings, redis_async: AsyncRedis, redis_sync: SyncRedis
+    settings: Settings, state_async: AsyncStateStore, state_sync: StateStore
 ) -> None:
     packages = Path(settings.DATA_DIR) / "packages"
     packages.mkdir(parents=True, exist_ok=True)
     (packages / "broken.zip").write_bytes(b"not a zip archive")
 
-    app = create_app(settings=settings, redis_async=redis_async, redis_sync=redis_sync)
+    app = create_app(settings=settings, state_async=state_async, state_sync=state_sync)
     async with _running(app) as client:
         connect = await client.post(
             "/api/plugins/broken/connect", json={"mode": "none"}, headers=AUTH

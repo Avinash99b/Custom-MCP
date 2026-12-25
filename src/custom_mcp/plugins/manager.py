@@ -2,7 +2,7 @@
 
 The registry validates packages through :mod:`custom_mcp.plugins.packaging`,
 stores the original ZIP bytes as the source of truth, keeps a freshly extracted
-copy under ``DATA_DIR/plugins/{slug}`` and records metadata in Redis. When a
+copy under ``DATA_DIR/plugins/{slug}`` and records metadata in SQLite. When a
 :class:`~custom_mcp.plugins.host.PluginHost` and
 :class:`~custom_mcp.plugins.loader.PluginLoader` are injected, it also loads the
 extracted code off the event loop, caches its validated tools and performs the
@@ -23,6 +23,7 @@ import os
 import re
 import secrets
 import shutil
+import time
 import uuid
 from collections.abc import Awaitable, Callable, Coroutine, Iterable, Mapping
 from dataclasses import dataclass, field
@@ -34,6 +35,8 @@ from urllib.parse import quote, quote_plus, unquote, unquote_plus, urlsplit, url
 
 from jsonschema import Draft202012Validator
 
+from custom_mcp.account_tools import inject_account_tool
+from custom_mcp.accounts import DEFAULT_ACCOUNT, account_context
 from custom_mcp.logging import get_logger
 from custom_mcp.plugins.host import PluginCallError, PluginHost
 from custom_mcp.plugins.loader import PluginLoader
@@ -47,16 +50,23 @@ from custom_mcp.plugins.packaging import (
     validate_package,
 )
 from custom_mcp.plugins.runtime import LoadState, PluginRuntime
-from custom_mcp.storage.manager import StorageManager, StorageTransaction
-from custom_mcp.storage.redis_client import AsyncRedis
+from custom_mcp.resources import read_memory_usage_mb, release_freed_memory
+from custom_mcp.storage.manager import (
+    DATA_NAMESPACE,
+    StorageManager,
+    StorageTransaction,
+)
+from custom_mcp.storage.state import ACCOUNT_ID_RE, AsyncStateStore
 from mcp_plugin_sdk import AuthMode, ConnectResult, PluginContext, Status, Tool
 
 logger = get_logger("plugins.manager")
 
-#: A slug must be used verbatim for every path and Redis key built from it.
+#: A slug must be used verbatim for every path and state key built from it.
 SLUG_PATTERN = SLUG_RE
 _CORE_PLUGINS_KEY = "core:plugins"
 _OAUTH_STATE_PREFIX = "core:oauth_state:"
+_TOOLS_CACHE_PREFIX = "core:plugin:"
+_ACCOUNT_ID_RE = ACCOUNT_ID_RE
 #: OAuth app-registration secrets preserved across ``disconnect`` so a later
 #: sign-in can reuse them instead of asking the owner to re-enter the client
 #: id/secret. Derived session tokens and any API key are still wiped.
@@ -81,6 +91,7 @@ LOADING = "loading"
 LOADED = "loaded"
 LOAD_FAILED = "load_failed"
 UNLOADING = "unloading"
+UNLOADED = "unloaded"
 
 #: Internal on-disk journal dirs for an unresolved replacement commit. The
 #: ``pending-`` name is deliberately outside the owned-scratch cleanup pattern.
@@ -240,6 +251,10 @@ def tool_to_dict(tool: Tool) -> dict[str, Any]:
 
 def _utc_now() -> str:
     return datetime.now(tz=UTC).isoformat()
+
+
+def _coerce_int(value: object) -> int:
+    return value if isinstance(value, int) and not isinstance(value, bool) else 0
 
 
 def _safe_error(exc: BaseException) -> str:
@@ -411,7 +426,7 @@ class PluginManager:
 
     def __init__(
         self,
-        redis: AsyncRedis,
+        state: AsyncStateStore,
         *,
         data_dir: str | Path,
         max_plugin_zip_bytes: int,
@@ -431,7 +446,7 @@ class PluginManager:
             raise ValueError(
                 "host, loader and storage must be supplied together to enable loading"
             )
-        self._redis = redis
+        self._state = state
         self._data_dir = Path(data_dir)
         self._packages_dir = self._data_dir / "packages"
         self._plugins_dir = self._data_dir / "plugins"
@@ -610,9 +625,140 @@ class PluginManager:
                     and record.load_state != LOAD_FAILED
                     and record.manifest is not None
                 ):
-                    await self._load_runtime(record, lock=lock, sem=sem)
+                    await self._prepare_lazy_runtime(record, lock=lock, sem=sem)
 
         await self._sync_membership()
+
+    async def _prepare_lazy_runtime(
+        self,
+        record: PluginRecord,
+        *,
+        lock: asyncio.Lock,
+        sem: asyncio.Semaphore,
+    ) -> None:
+        """Create a cached-tool placeholder runtime without importing plugin code."""
+        assert self.loading_enabled and record.manifest is not None
+        slug = record.slug
+        await self._state.ensure_default_account(slug)
+        runtime = self._new_runtime(slug, record.manifest, lock=lock, sem=sem)
+        runtime.load_state = LoadState.UNLOADED
+        runtime.instance = None
+        runtime.tools = []
+        runtime.base_tools = await self._load_cached_tools(slug)
+        record.runtime = runtime
+        record.load_state = UNLOADED
+        record.load_error = None
+        await self._apply_account_tools(runtime, record)
+
+    async def _load_code_in_place(
+        self, record: PluginRecord, runtime: PluginRuntime
+    ) -> bool:
+        """Load code on first use without remounting the cached MCP app."""
+        if not self.loading_enabled or self._loader is None:
+            return False
+        slug = record.slug
+        state = await self._loader.load(runtime, self._plugin_dir(slug))
+        if state != LoadState.LOADED:
+            record.load_state = LOAD_FAILED
+            record.load_error = runtime.load_error or "Plugin failed to load."
+            runtime.load_state = LoadState.LOAD_FAILED
+            await self._persist_status(slug, Status.NOT_CONNECTED)
+            return False
+        record.load_state = LOADED
+        record.load_error = None
+        runtime.load_state = LoadState.LOADED
+        await self._redact_listed_tools(runtime, record, runtime.tools)
+        await self._after_load_connect(runtime, record)
+        if runtime.mounted is None:
+            await self._notify_runtime_change(slug, runtime)
+        return True
+
+    async def ensure_loaded(self, slug: str) -> PluginRuntime | None:
+        """Load ``slug`` on first use, returning its runtime (or ``None``)."""
+        if not is_valid_slug(slug):
+            return None
+        lock = await self._lock_for(slug)
+        async with lock:
+            record = self._records.get(slug)
+            if record is None or record.manifest is None:
+                return None
+            runtime = record.runtime
+            if runtime is None:
+                sem = await self._sem_for(slug)
+                runtime = self._new_runtime(slug, record.manifest, lock=lock, sem=sem)
+                recipe = await self._load_cached_tools(slug)
+                runtime.base_tools = recipe
+                runtime.tools = recipe
+                runtime.load_state = LoadState.UNLOADED
+                runtime.instance = None
+                record.runtime = runtime
+                record.load_state = UNLOADED
+                await self._apply_account_tools(runtime, record)
+            if runtime.instance is None:
+                await self._load_code_in_place(record, runtime)
+            return runtime
+
+    async def unload_idle(
+        self, idle_seconds: float = 300.0, *, force: bool = False
+    ) -> list[str]:
+        """Unload owed idle plugin instances while keeping cached tools mounted."""
+        if not self.loading_enabled or self._loader is None:
+            return []
+        if self._host is None:
+            return []
+        if force:
+            idle_seconds = 0.0
+        now = time.monotonic()
+        unloaded: list[str] = []
+        for slug in list(self._records):
+            record = self._records.get(slug)
+            if record is None or record.runtime is None:
+                continue
+            runtime = record.runtime
+            if runtime.instance is None or record.load_state != LOADED:
+                continue
+            if runtime.active_calls > 0 or self._host.leaked_workers(slug) > 0:
+                continue
+            if not force and now - runtime.last_used < idle_seconds:
+                continue
+            lock = await self._lock_for(slug)
+            async with lock:
+                if runtime.active_calls > 0 or self._host.leaked_workers(slug) > 0:
+                    continue
+                before_mb = read_memory_usage_mb()
+                base = list(runtime.base_tools or runtime.tools)
+                try:
+                    await self._loader.unload(runtime)
+                except asyncio.CancelledError:
+                    raise
+                except Exception:
+                    logger.warning(
+                        "plugin_idle_unload_failed",
+                        extra={"extra_fields": {"slug": slug}},
+                    )
+                    continue
+                runtime.instance = None
+                runtime.base_tools = base
+                runtime.tools = []
+                runtime.load_state = LoadState.UNLOADED
+                record.runtime = runtime
+                record.load_state = UNLOADED
+                await self._apply_account_tools(runtime, record)
+                runtime.last_used = time.monotonic()
+                unloaded.append(slug)
+                release_freed_memory()
+                after_mb = read_memory_usage_mb()
+                logger.info(
+                    "plugin_unloaded_idle",
+                    extra={
+                        "extra_fields": {
+                            "slug": slug,
+                            "memory_before_mb": round(before_mb, 1),
+                            "memory_after_mb": round(after_mb, 1),
+                        }
+                    },
+                )
+        return unloaded
 
     async def _load_stored_package(self, slug: str, path: Path) -> PluginRecord:
         try:
@@ -999,40 +1145,53 @@ class PluginManager:
     async def _after_load_connect(
         self, runtime: PluginRuntime, record: PluginRecord
     ) -> None:
-        """Apply the Phase 2 auto-connect policy without touching load state.
-
-        Connect is attempted when the plugin is ``none``-auth or a mode has been
-        selected in stored metadata. A connect failure never marks the plugin
-        ``load_failed``: its tools stay cached and listed, and the connection
-        status records the error.
-        """
+        """Apply the auto-connect policy per account without touching load state."""
         assert self._host is not None
         slug = runtime.slug
         manifest = runtime.manifest
-        mode = await self._meta_auth_mode(slug)
-        should_connect = AuthMode.NONE in manifest.auth_modes or mode is not None
-        if not should_connect:
-            runtime.status = Status.NOT_CONNECTED
-            await self._persist_status(slug, Status.NOT_CONNECTED)
-            return
-
-        try:
-            # Retain pre-connect secrets: a plugin connect() may refresh and
-            # rotate its tokens (the old values must stay redactable).
-            await self.retain_current_secrets(slug)
-            result = await self._host.call(runtime, "connect")
-            status = result.status if isinstance(result, ConnectResult) else Status.ERROR
-        except asyncio.CancelledError:
-            raise
-        except PluginCallError as exc:
-            status = Status.ERROR
-            await self._log_safe(slug, exc.safe_message)
-        except Exception:
-            status = Status.ERROR
-            await self._log_safe(slug, "Plugin connect failed.")
-
-        runtime.status = status
-        await self._persist_status(slug, status)
+        meta_mode = await self._meta_auth_mode(slug)
+        accounts = await self._account_rows(slug)
+        for account in accounts:
+            account_id = str(account.get("id") or "default")
+            stored_mode = account.get("auth_mode")
+            mode = (
+                stored_mode
+                if isinstance(stored_mode, str) and stored_mode
+                else (meta_mode if account_id == DEFAULT_ACCOUNT else None)
+            )
+            allow_none = (
+                AuthMode.NONE in manifest.auth_modes
+                and account_id == DEFAULT_ACCOUNT
+            )
+            if mode is None and not allow_none:
+                await self._set_account_connection(
+                    slug, account_id, Status.NOT_CONNECTED
+                )
+                continue
+            try:
+                await self.retain_current_secrets(slug)
+                with account_context(account_id):
+                    result = await self._host.call(runtime, "connect")
+                status = (
+                    result.status if isinstance(result, ConnectResult) else Status.ERROR
+                )
+                last_error: str | None = None
+            except asyncio.CancelledError:
+                raise
+            except PluginCallError as exc:
+                status = Status.ERROR
+                last_error = exc.safe_message
+                await self._log_safe(slug, exc.safe_message)
+            except Exception:
+                status = Status.ERROR
+                last_error = "Plugin connect failed."
+                await self._log_safe(slug, "Plugin connect failed.")
+            await self._set_account_connection(
+                slug,
+                account_id,
+                status,
+                last_error=last_error,
+            )
         await self._refresh_tools(runtime, record)
 
     async def _refresh_tools(
@@ -1118,8 +1277,76 @@ class PluginManager:
             safe = self._redact_tool(runtime.slug, index, tool, secrets)
             if safe is not None:
                 redacted.append(safe)
-        runtime.tools = redacted
+        runtime.base_tools = redacted
+        await self._apply_account_tools(runtime, record)
+
+    async def _apply_account_tools(
+        self, runtime: PluginRuntime, record: PluginRecord
+    ) -> None:
+        """Inject the core account argument into cached schemas for current accounts."""
+        await self._state.ensure_default_account(runtime.slug)
+        accounts = await self._state.list_accounts(runtime.slug)
+        runtime.accounts = accounts
+        runtime.account_statuses = {}
+        for account in accounts:
+            account_id = str(account.get("id") or account.get("account_id") or "default")
+            with contextlib.suppress(ValueError):
+                runtime.account_statuses[account_id] = Status(
+                    str(account.get("status") or "not_connected")
+                )
+        default = next(
+            (a for a in accounts if str(a.get("id")) == "default"),
+            accounts[0] if accounts else None,
+        )
+        if default is not None:
+            with contextlib.suppress(ValueError):
+                runtime.status = Status(str(default.get("status") or "not_connected"))
+        runtime.tools = [
+            inject_account_tool(tool, accounts) for tool in runtime.base_tools
+        ]
         record.tools = [tool_to_dict(tool) for tool in runtime.tools]
+        await self._persist_base_tools(runtime.slug, runtime.base_tools)
+
+    async def _persist_base_tools(self, slug: str, tools: list[Tool]) -> None:
+        payload = json.dumps(
+            [
+                {
+                    "name": tool.name,
+                    "description": tool.description,
+                    "input_schema": tool.input_schema,
+                }
+                for tool in tools
+            ],
+            separators=(",", ":"),
+            allow_nan=False,
+        )
+        with contextlib.suppress(Exception):
+            await self._state.set(f"{_TOOLS_CACHE_PREFIX}{slug}:tools", payload)
+
+    async def _load_cached_tools(self, slug: str) -> list[Tool]:
+        raw = await self._state.get(f"{_TOOLS_CACHE_PREFIX}{slug}:tools")
+        if raw is None:
+            return []
+        try:
+            data = json.loads(raw)
+        except (TypeError, ValueError):
+            return []
+        if not isinstance(data, list):
+            return []
+        tools: list[Tool] = []
+        for item in data:
+            if not isinstance(item, dict):
+                continue
+            name = item.get("name")
+            description = item.get("description")
+            schema = item.get("input_schema")
+            if (
+                isinstance(name, str)
+                and isinstance(description, str)
+                and isinstance(schema, dict)
+            ):
+                tools.append(Tool(name=name, description=description, input_schema=schema))
+        return tools
 
     def _redact_tool(
         self,
@@ -1251,35 +1478,279 @@ class PluginManager:
         await self._redact_listed_tools(runtime, record, runtime.tools)
         return True
 
+    def _validate_account_fields(
+        self,
+        account_id: str,
+        label: object,
+        note: object,
+    ) -> tuple[str, str, str]:
+        if (
+            not isinstance(account_id, str)
+            or _ACCOUNT_ID_RE.fullmatch(account_id) is None
+        ):
+            raise PluginConnectError(
+                "invalid_request",
+                "Account id must match ^[a-z0-9][a-z0-9-]{0,39}$.",
+            )
+        if not isinstance(label, str) or not label.strip() or len(label) > 100:
+            raise PluginConnectError(
+                "invalid_request", "Account label must be 1-100 characters."
+            )
+        if not isinstance(note, str) or len(note) > 500:
+            raise PluginConnectError(
+                "invalid_request", "Account note must be at most 500 characters."
+            )
+        return account_id, label.strip(), note
+
+    async def _account_rows(self, slug: str) -> list[dict[str, Any]]:
+        await self._state.ensure_default_account(slug)
+        rows = await self._state.list_accounts(slug)
+        return [dict(row) for row in rows]
+
+    async def _require_account(self, slug: str, account_id: str) -> dict[str, Any]:
+        await self._state.ensure_default_account(slug)
+        row = await self._state.get_account(slug, account_id)
+        if row is None:
+            raise PluginConnectError("not_found", "No such account.")
+        return dict(row)
+
+    async def _refresh_accounts_view(self, slug: str, *, remount: bool = True) -> None:
+        record = self._records.get(slug)
+        if record is None:
+            return
+        runtime = record.runtime
+        if runtime is None:
+            return
+        await self._apply_account_tools(runtime, record)
+        if remount and (
+            runtime.instance is not None or runtime.mounted is not None
+        ):
+            await self._notify_runtime_change(slug, runtime)
+
+    async def list_accounts(self, slug: str) -> list[dict[str, Any]] | None:
+        if not is_valid_slug(slug) or slug not in self._records:
+            return None
+        rows = await self._account_rows(slug)
+        return [await self._account_public_view(slug, row) for row in rows]
+
+    async def get_account_view(
+        self, slug: str, account_id: str
+    ) -> dict[str, Any] | None:
+        if not is_valid_slug(slug) or slug not in self._records:
+            return None
+        row = await self._state.get_account(slug, account_id)
+        if row is None:
+            return None
+        return await self._account_public_view(slug, dict(row))
+
+    async def _overlay_account_detail(
+        self, detail: dict[str, Any], slug: str, account_id: str
+    ) -> dict[str, Any]:
+        row = await self._state.get_account(slug, account_id)
+        if row is not None:
+            detail["account_id"] = account_id
+            detail["status"] = str(row.get("status") or "not_connected")
+            detail["auth_mode"] = row.get("auth_mode")
+            detail["fail_count"] = _coerce_int(row.get("fail_count"))
+            detail["transient_error_count"] = _coerce_int(
+                row.get("transient_error_count")
+            )
+            detail["last_ping_at"] = row.get("last_ping_at")
+            detail["last_error"] = await self._redact(slug, row.get("last_error"))
+        if self._storage is not None:
+            with contextlib.suppress(Exception):
+                detail["secret_names"] = await self._storage.secret_names(
+                    slug, account_id=account_id
+                )
+        return detail
+
+    async def _account_public_view(
+        self, slug: str, row: dict[str, Any]
+    ) -> dict[str, Any]:
+        account_id = str(row.get("id") or row.get("account_id") or "default")
+        names: list[str] = []
+        if self._storage is not None:
+            with contextlib.suppress(Exception):
+                names = await self._storage.secret_names(slug, account_id=account_id)
+        else:
+            names = await self._secret_names(slug)
+        return {
+            "id": account_id,
+            "account_id": account_id,
+            "label": str(row.get("label") or account_id),
+            "note": str(row.get("note") or ""),
+            "auth_mode": row.get("auth_mode"),
+            "status": str(row.get("status") or "not_connected"),
+            "fail_count": _coerce_int(row.get("fail_count")),
+            "transient_error_count": _coerce_int(row.get("transient_error_count")),
+            "last_ping_at": row.get("last_ping_at"),
+            "last_error": await self._redact(slug, row.get("last_error")),
+            "secret_names": names,
+        }
+
+    async def create_account(
+        self,
+        slug: str,
+        account_id: str,
+        *,
+        label: object = None,
+        note: object = "",
+    ) -> dict[str, Any]:
+        if not is_valid_slug(slug):
+            raise PluginConnectError("not_found", "No such plugin.")
+        account_id, clean_label, clean_note = self._validate_account_fields(
+            account_id,
+            account_id if label is None else label,
+            "" if note is None else note,
+        )
+        lock = await self._lock_for(slug)
+        async with lock:
+            if slug not in self._records:
+                raise PluginConnectError("not_found", "No such plugin.")
+            self._require_not_pending(slug)
+            await self._state.ensure_default_account(slug)
+            if account_id == DEFAULT_ACCOUNT or (
+                await self._state.get_account(slug, account_id) is not None
+            ):
+                raise PluginConnectError(
+                    "invalid_request", "An account with this id already exists."
+                )
+            row = await self._state.create_account(
+                slug, account_id, label=clean_label, note=clean_note
+            )
+            if row is None:
+                raise PluginConnectError(
+                    "invalid_request", "An account with this id already exists."
+                )
+            await self._refresh_accounts_view(slug)
+            return await self._account_public_view(slug, dict(row))
+
+    async def update_account(
+        self,
+        slug: str,
+        account_id: str,
+        *,
+        label: object = None,
+        note: object = None,
+    ) -> dict[str, Any]:
+        if not is_valid_slug(slug):
+            raise PluginConnectError("not_found", "No such plugin.")
+        lock = await self._lock_for(slug)
+        async with lock:
+            if slug not in self._records:
+                raise PluginConnectError("not_found", "No such plugin.")
+            existing = await self._require_account(slug, account_id)
+            new_label = existing["label"] if label is None else label
+            new_note = existing["note"] if note is None else note
+            _, clean_label, clean_note = self._validate_account_fields(
+                account_id, new_label, new_note
+            )
+            row = await self._state.update_account(
+                slug, account_id, label=clean_label, note=clean_note
+            )
+            if row is None:
+                raise PluginConnectError("not_found", "No such account.")
+            await self._refresh_accounts_view(slug)
+            return await self._account_public_view(slug, dict(row))
+
+    async def delete_account(self, slug: str, account_id: str) -> None:
+        if not is_valid_slug(slug):
+            raise PluginConnectError("not_found", "No such plugin.")
+        if account_id == DEFAULT_ACCOUNT:
+            raise PluginConnectError(
+                "invalid_request", "The default account cannot be deleted."
+            )
+        lock = await self._lock_for(slug)
+        async with lock:
+            record = self._records.get(slug)
+            if record is None:
+                raise PluginConnectError("not_found", "No such plugin.")
+            await self._require_account(slug, account_id)
+            runtime = record.runtime
+            if (
+                self.loading_enabled
+                and runtime is not None
+                and runtime.instance is not None
+            ):
+                assert self._host is not None
+                with account_context(account_id), contextlib.suppress(Exception):
+                    await self._host.call(runtime, "on_disconnect")
+            deleted = await self._state.delete_account(slug, account_id)
+            if not deleted:
+                raise PluginConnectError("not_found", "No such account.")
+            await self._state.delete_oauth_states(slug, account_id)
+            if runtime is not None:
+                runtime.account_statuses.pop(account_id, None)
+            await self._refresh_accounts_view(slug)
+            await self._log_safe(slug, f"Account '{account_id}' was deleted.")
+
+    async def _set_account_connection(
+        self,
+        slug: str,
+        account_id: str,
+        status: Status,
+        *,
+        auth_mode: str | object | None = ...,
+        last_error: str | object | None = ...,
+        reset_counters: bool = False,
+    ) -> None:
+        """Persist connection state for one account (and mirror default meta)."""
+        await self._state.ensure_default_account(slug)
+        fields: dict[str, object] = {"status": status.value}
+        if auth_mode is not ...:
+            fields["auth_mode"] = auth_mode
+        if last_error is not ...:
+            fields["last_error"] = last_error
+        if reset_counters:
+            fields["fail_count"] = 0
+            fields["transient_error_count"] = 0
+        await self._state.update_account_state(slug, account_id, **fields)
+        runtime = self.runtime_for(slug)
+        if runtime is not None:
+            runtime.account_statuses[account_id] = status
+            if account_id == DEFAULT_ACCOUNT:
+                runtime.status = status
+        if account_id == DEFAULT_ACCOUNT:
+            if auth_mode is not ...:
+                await self._set_auth_mode(slug, auth_mode if isinstance(auth_mode, str) else None)
+            await self._persist_status(slug, status)
+            if last_error is not ...:
+                await self._set_last_error(
+                    slug, last_error if isinstance(last_error, str) else None
+                )
+            if reset_counters:
+                await self._reset_meta_counters(slug)
+
+    async def _reset_meta_counters(self, slug: str) -> None:
+        meta = await self._read_meta(slug)
+        meta["fail_count"] = 0
+        meta["transient_error_count"] = 0
+        await self._state.set(
+            self._meta_key(slug),
+            json.dumps(meta, separators=(",", ":"), sort_keys=True),
+        )
+
+    async def _ensure_runtime_loaded_for_account(
+        self, record: PluginRecord, slug: str
+    ) -> PluginRuntime:
+        runtime = record.runtime
+        if runtime is None:
+            raise PluginConnectError("not_loaded", "The plugin is not loaded.")
+        if runtime.instance is None:
+            await self._load_code_in_place(record, runtime)
+        if runtime.instance is None:
+            raise PluginConnectError("not_loaded", "The plugin is not loaded.")
+        return runtime
+
     async def connect(
         self,
         slug: str,
         *,
         mode: str,
         credentials: Mapping[str, Any] | None = None,
+        account_id: str = DEFAULT_ACCOUNT,
     ) -> dict[str, Any]:
-        """Validate the selected mode, apply credentials and run ``connect``.
-
-        Raises :class:`PluginConnectError` for a plugin-domain failure
-        (``not_found``, ``not_loaded`` or ``invalid_request``). For ``api_key``
-        the credential is stored first, so the ``on_api_key_set`` hook and the
-        plugin instance can read it from ``core.api_key``. For ``oauth`` the
-        resolved ``client_id``/``client_secret`` are stored before
-        ``on_oauth_credentials_set``; an omitted ``client_id`` reuses the stored
-        ``core.oauth_client_id``. A hook or ``connect`` failure is recorded as a
-        safe ``last_error``/``error`` status and still returns the refreshed
-        detail rather than raising.
-
-        When ``connect`` reports ``oauth_required`` a single-use, slug-bound
-        state is created and the returned detail carries a validated absolute
-        http(s) ``redirect_url`` (the plugin ``redirect_url`` with ``state``
-        inserted/replaced, or the plugin sign-in URL). A hostile/invalid URL is
-        treated as a connect failure instead of being surfaced to the browser.
-
-        A generation sealed by ``disconnect`` is never unsealed: it is unloaded
-        and a fresh generation replaces it (see :meth:`_rebuild_sealed_runtime`),
-        so a leaked worker from the retired generation can never write again.
-        """
+        """Validate the selected mode, apply credentials and run ``connect``."""
         if not is_valid_slug(slug):
             raise PluginConnectError("not_found", "No such plugin.")
         self._require_not_pending(slug)
@@ -1288,13 +1759,12 @@ class PluginManager:
             self._require_not_pending(slug)
             record = self._records.get(slug)
             runtime = record.runtime if record is not None else None
-            if (
-                not self.loading_enabled
-                or record is None
-                or runtime is None
-                or runtime.instance is None
-                or record.load_state != LOADED
-            ):
+            if not self.loading_enabled or record is None or runtime is None:
+                raise PluginConnectError("not_loaded", "The plugin is not loaded.")
+            await self._require_account(slug, account_id)
+            if runtime.instance is None:
+                await self._load_code_in_place(record, runtime)
+            if runtime.instance is None or record.load_state != LOADED:
                 raise PluginConnectError("not_loaded", "The plugin is not loaded.")
 
             supported = {item.value for item in runtime.manifest.auth_modes}
@@ -1304,8 +1774,6 @@ class PluginManager:
                     "The plugin does not support this authentication mode.",
                 )
 
-            # Validate every credential *before* any state change. A rejected
-            # request must not unmount or rebuild a loaded, disconnected plugin.
             api_key: str | None = None
             client_id: str | None = None
             client_secret: str | None = None
@@ -1315,16 +1783,14 @@ class PluginManager:
                     raise PluginConnectError("invalid_request", "An API key is required.")
                 api_key = candidate
             elif mode == AuthMode.OAUTH.value:
-                client_id, client_secret = await self._resolve_oauth_credentials(
-                    slug, credentials or {}
-                )
+                with account_context(account_id):
+                    client_id, client_secret = await self._resolve_oauth_credentials(
+                        slug, credentials or {}
+                    )
 
             if runtime.seal is not None and runtime.seal.is_set():
-                # The generation was retired by ``disconnect``. Rebuild it rather
-                # than clearing the seal, so leaked workers stay sealed forever.
                 sem = await self._sem_for(slug)
                 if not await self._rebuild_sealed_runtime(record, lock=lock, sem=sem):
-                    # Never leave a stale mounted app for unloadable code.
                     await self._notify_runtime_change(slug, None)
                     raise PluginConnectError(
                         "not_loaded",
@@ -1335,96 +1801,113 @@ class PluginManager:
                 runtime = rebuilt
 
             if api_key is not None:
-                assert self._storage is not None  # guarded by loading_enabled
-                # Store the exact value (never trimmed) before the hook so the
-                # plugin can read ``core.api_key``.
-                await self._storage.set_core_secret(slug, "core.api_key", api_key)
-                # Remember it so any later description refresh can still redact a
-                # credential the plugin cached in memory.
+                assert self._storage is not None
+                await self._storage.set_core_secret(
+                    slug, "core.api_key", api_key, account_id=account_id
+                )
                 self.retain_secrets(slug, (api_key,))
             elif mode == AuthMode.OAUTH.value:
-                assert self._storage is not None  # guarded by loading_enabled
+                assert self._storage is not None
                 assert client_id is not None
-                # Store the exact, untrimmed values before the credential hook.
                 await self._storage.set_core_secret(
-                    slug, "core.oauth_client_id", client_id
+                    slug, "core.oauth_client_id", client_id, account_id=account_id
                 )
                 self.retain_secrets(slug, (client_id,))
                 if client_secret is not None:
                     await self._storage.set_core_secret(
-                        slug, "core.oauth_client_secret", client_secret
+                        slug,
+                        "core.oauth_client_secret",
+                        client_secret,
+                        account_id=account_id,
                     )
                     self.retain_secrets(slug, (client_secret,))
 
-            assert self._host is not None  # guarded by loading_enabled
+            assert self._host is not None
             redirect_url: str | None = None
-            try:
-                if api_key is not None:
-                    await self._host.call(runtime, "on_api_key_set", api_key)
-                elif mode == AuthMode.OAUTH.value:
-                    assert client_id is not None
-                    await self._host.call(
-                        runtime, "on_oauth_credentials_set", client_id, client_secret
+            with account_context(account_id):
+                try:
+                    if api_key is not None:
+                        await self._host.call(runtime, "on_api_key_set", api_key)
+                    elif mode == AuthMode.OAUTH.value:
+                        assert client_id is not None
+                        await self._host.call(
+                            runtime,
+                            "on_oauth_credentials_set",
+                            client_id,
+                            client_secret,
+                        )
+                    await self.retain_current_secrets(slug)
+                    result = await self._host.call(runtime, "connect")
+                except asyncio.CancelledError:
+                    raise
+                except PluginCallError as exc:
+                    await self._log_safe(slug, exc.safe_message)
+                    await self._set_account_connection(
+                        slug,
+                        account_id,
+                        Status.ERROR,
+                        auth_mode=mode,
+                        last_error=exc.safe_message,
                     )
-                # Retain pre-connect secrets: connect() may refresh and rotate
-                # tokens, and the replaced values must stay redactable.
-                await self.retain_current_secrets(slug)
-                result = await self._host.call(runtime, "connect")
-            except asyncio.CancelledError:
-                raise
-            except PluginCallError as exc:
-                # Never surface plugin text: ``safe_message`` is host-produced.
-                runtime.status = Status.ERROR
-                await self._log_safe(slug, exc.safe_message)
-                await self._set_auth_mode(slug, mode)
-                await self._persist_status(slug, Status.ERROR)
-                await self._set_last_error(slug, exc.safe_message)
-            except Exception:
-                # Defensive: the host normalizes plugin failures, so this only
-                # guards a host-side bug without leaking plugin text.
-                runtime.status = Status.ERROR
-                await self._log_safe(slug, "Plugin connect failed.")
-                await self._set_auth_mode(slug, mode)
-                await self._persist_status(slug, Status.ERROR)
-                await self._set_last_error(slug, "Plugin connect failed.")
-            else:
-                if mode == AuthMode.OAUTH.value and result.status is Status.OAUTH_REQUIRED:
-                    redirect_url = await self._begin_oauth(runtime, slug, result)
-                    if redirect_url is not None:
-                        # Never surface a stored credential inside the URL the
-                        # browser will follow, even when the plugin embedded one;
-                        # an encoding that cannot be rewritten is refused.
-                        redirect_url = await self._redact_url(slug, redirect_url)
-                    if redirect_url is None:
-                        # Hostile/invalid/secret-bearing URL: fail safely.
-                        runtime.status = Status.ERROR
-                        await self._log_safe(slug, _OAUTH_REDIRECT_INVALID)
-                        await self._set_auth_mode(slug, mode)
-                        await self._persist_status(slug, Status.ERROR)
-                        await self._set_last_error(slug, _OAUTH_REDIRECT_INVALID)
-                    else:
-                        await self._set_auth_mode(slug, mode)
-                        runtime.status = Status.OAUTH_REQUIRED
-                        await self._persist_status(slug, Status.OAUTH_REQUIRED)
+                except Exception:
+                    await self._log_safe(slug, "Plugin connect failed.")
+                    await self._set_account_connection(
+                        slug,
+                        account_id,
+                        Status.ERROR,
+                        auth_mode=mode,
+                        last_error="Plugin connect failed.",
+                    )
                 else:
-                    await self._set_auth_mode(slug, mode)
-                    runtime.status = result.status
-                    await self._persist_status(slug, result.status)
+                    if (
+                        mode == AuthMode.OAUTH.value
+                        and result.status is Status.OAUTH_REQUIRED
+                    ):
+                        redirect_url = await self._begin_oauth(
+                            runtime, slug, result, account_id
+                        )
+                        if redirect_url is not None:
+                            redirect_url = await self._redact_url(slug, redirect_url)
+                        if redirect_url is None:
+                            await self._log_safe(slug, _OAUTH_REDIRECT_INVALID)
+                            await self._set_account_connection(
+                                slug,
+                                account_id,
+                                Status.ERROR,
+                                auth_mode=mode,
+                                last_error=_OAUTH_REDIRECT_INVALID,
+                            )
+                        else:
+                            await self._set_account_connection(
+                                slug,
+                                account_id,
+                                Status.OAUTH_REQUIRED,
+                                auth_mode=mode,
+                                last_error=None,
+                            )
+                    else:
+                        await self._set_account_connection(
+                            slug,
+                            account_id,
+                            result.status,
+                            auth_mode=mode,
+                            last_error=None,
+                            reset_counters=result.status is Status.CONNECTED,
+                        )
 
-            # Retain whatever credentials the plugin stored during the hook so a
-            # later snapshot failure cannot lose the redaction history for them.
             await self.retain_current_secrets(slug)
             await self._refresh_tools(runtime, record)
             await self._notify_runtime_change(slug, runtime)
             detail = await self.detail(slug)
             if detail is None:
                 raise PluginConnectError("not_found", "No such plugin.")
+            await self._overlay_account_detail(detail, slug, account_id)
             if redirect_url is not None:
                 detail["redirect_url"] = redirect_url
             return detail
 
     async def _resolve_oauth_credentials(
-        self, slug: str, credentials: Mapping[str, Any]
+        self, slug: str, credentials: Mapping[str, Any], *, account_id: str | None = None
     ) -> tuple[str, str | None]:
         """Resolve OAuth client credentials, reusing the stored client id.
 
@@ -1436,7 +1919,9 @@ class PluginManager:
         raw_id = credentials.get("client_id")
         if raw_id is None or (isinstance(raw_id, str) and not raw_id):
             assert self._storage is not None  # guarded by loading_enabled
-            stored = await self._storage.get_core_secret(slug, "core.oauth_client_id")
+            stored = await self._storage.get_core_secret(
+                slug, "core.oauth_client_id", account_id=account_id
+            )
             if not isinstance(stored, str) or not stored:
                 raise PluginConnectError("invalid_request", "A client id is required.")
             client_id = stored
@@ -1457,7 +1942,11 @@ class PluginManager:
         return client_id, client_secret
 
     async def _begin_oauth(
-        self, runtime: PluginRuntime, slug: str, result: ConnectResult
+        self,
+        runtime: PluginRuntime,
+        slug: str,
+        result: ConnectResult,
+        account_id: str = DEFAULT_ACCOUNT,
     ) -> str | None:
         """Create a single-use state and build a validated sign-in URL.
 
@@ -1468,7 +1957,7 @@ class PluginManager:
         in data ``pkce:{state}`` is retained for redaction, since it lives in the
         data namespace rather than the secret namespace.
         """
-        state = await self.create_oauth_state(slug)
+        state = await self.create_oauth_state(slug, account_id=account_id)
         raw = result.redirect_url
         if isinstance(raw, str) and raw:
             validated = _absolute_http_url(raw)
@@ -1479,9 +1968,10 @@ class PluginManager:
             # No plugin redirect URL: fall back to the explicit sign-in hook.
             assert self._host is not None  # guarded by loading_enabled
             try:
-                candidate = await self._host.call(
-                    runtime, "get_oauth_sign_in_url", state
-                )
+                with account_context(account_id):
+                    candidate = await self._host.call(
+                        runtime, "get_oauth_sign_in_url", state
+                    )
             except asyncio.CancelledError:
                 raise
             except PluginCallError as exc:
@@ -1493,10 +1983,12 @@ class PluginManager:
             if _absolute_http_url(candidate) is None:
                 return None
             url = str(candidate)
-        await self._retain_pkce_verifier(slug, state)
+        await self._retain_pkce_verifier(slug, state, account_id)
         return url
 
-    async def _retain_pkce_verifier(self, slug: str, state: str) -> None:
+    async def _retain_pkce_verifier(
+        self, slug: str, state: str, account_id: str = DEFAULT_ACCOUNT
+    ) -> None:
         """Retain a plugin's PKCE verifier, which lives in data ``pkce:{state}``.
 
         The contract mandates that location, so it is not covered by the secret
@@ -1505,9 +1997,10 @@ class PluginManager:
         """
         if self._logs is None or not state:
             return
-        key = f"plugin:{self._require_slug(slug)}:data:pkce:{state}"
         try:
-            raw = await self._redis.get(key)
+            raw = await self._state.plugin_get(
+                self._require_slug(slug), account_id, DATA_NAMESPACE, f"pkce:{state}"
+            )
         except Exception:
             return
         if raw is None:
@@ -1530,11 +2023,15 @@ class PluginManager:
         """
         if self._logs is None:
             return url
-        permitted = await self._stored_client_id(slug)
+        permitted_ids: set[str] = set()
+        for account in await self._account_rows(slug):
+            value = await self._stored_client_id(slug, str(account.get("id") or "default"))
+            if value:
+                permitted_ids.add(value)
         secrets = [
             secret
             for secret in dict.fromkeys(await self._logs.redaction_strings(slug))
-            if not (permitted is not None and secret == permitted)
+            if secret not in permitted_ids
         ]
         candidates: list[str] = []
         for secret in secrets:
@@ -1544,62 +2041,65 @@ class PluginManager:
             return None
         return redacted
 
-    async def _stored_client_id(self, slug: str) -> str | None:
+    async def _stored_client_id(
+        self, slug: str, account_id: str | None = None
+    ) -> str | None:
         """Return the stored OAuth client id (a public protocol identifier)."""
         if self._storage is None:
             return None
         try:
-            value = await self._storage.get_core_secret(slug, "core.oauth_client_id")
+            value = await self._storage.get_core_secret(
+                slug, "core.oauth_client_id", account_id=account_id
+            )
         except Exception:
             return None
         return value if isinstance(value, str) and value else None
 
-    async def create_oauth_state(self, slug: str) -> str:
-        """Create and store a single-use, slug-bound OAuth state token.
-
-        Stored as ``core:oauth_state:{state}`` = ``{slug, created_at}`` JSON with
-        an ``EX`` TTL of :data:`_OAUTH_STATE_TTL_SECONDS`. The state is consumed
-        exactly once via :meth:`consume_oauth_state` (GETDEL).
-        """
+    async def create_oauth_state(
+        self, slug: str, *, account_id: str = DEFAULT_ACCOUNT
+    ) -> str:
+        """Create and store a single-use, slug/account-bound OAuth state token."""
         checked = self._require_slug(slug)
+        await self._require_account(checked, account_id)
         state = secrets.token_urlsafe(32)
         payload = json.dumps(
-            {"slug": checked, "created_at": _utc_now()},
+            {
+                "slug": checked,
+                "account_id": account_id,
+                "created_at": _utc_now(),
+            },
             separators=(",", ":"),
             sort_keys=True,
         )
-        await self._redis.set(
+        await self._state.set(
             f"{_OAUTH_STATE_PREFIX}{state}", payload, ex=_OAUTH_STATE_TTL_SECONDS
         )
         return state
 
-    async def consume_oauth_state(self, state: str, slug: str) -> bool:
-        """Atomically consume a state token; ``True`` only when it matched.
-
-        Uses a single Redis ``GETDEL`` so the token is single-use even under
-        concurrent callbacks. Returns ``True`` only when the key existed *and*
-        its stored ``slug`` equals ``slug``; in either failure case the key (if
-        present) is still consumed.
-        """
+    async def _consume_state_record(self, state: str) -> dict[str, Any] | None:
         if not isinstance(state, str) or not state:
-            return False
-        raw = await self._redis.getdel(f"{_OAUTH_STATE_PREFIX}{state}")
-        parsed = _parse_json_object(raw)
+            return None
+        raw = await self._state.getdel(f"{_OAUTH_STATE_PREFIX}{state}")
+        return _parse_json_object(raw)
+
+    async def consume_oauth_state(
+        self, state: str, slug: str, account_id: str | None = None
+    ) -> bool:
+        """Atomically consume a state token; ``True`` only when it matched."""
+        parsed = await self._consume_state_record(state)
         if parsed is None:
             return False
-        return parsed.get("slug") == slug
+        if parsed.get("slug") != slug:
+            return False
+        return not (
+            account_id is not None
+            and parsed.get("account_id", DEFAULT_ACCOUNT) != account_id
+        )
 
     async def complete_oauth(
         self, slug: str, *, code: str, state: str
     ) -> dict[str, Any]:
-        """Finish an OAuth callback under the lifecycle lock.
-
-        Consumes and validates ``state`` (single-use), runs ``on_oauth_result``
-        through the host, persists ``auth_mode='oauth'`` and the returned status,
-        re-lists tools and re-mounts. A forged/reused/expired/mismatched state
-        raises :class:`PluginConnectError` *before* any status change. A plugin
-        failure maps to a safe ``error`` status; details never carry plugin text.
-        """
+        """Finish an OAuth callback for the account stored in the state row."""
         if not is_valid_slug(slug):
             raise PluginConnectError("not_found", "No such plugin.")
         self._require_not_pending(slug)
@@ -1612,71 +2112,82 @@ class PluginManager:
                 not self.loading_enabled
                 or record is None
                 or runtime is None
-                or runtime.instance is None
-                or record.load_state != LOADED
+                or record.load_state == LOAD_FAILED
             ):
                 raise PluginConnectError("not_loaded", "The plugin is not loaded.")
-            # Consume before any mutation: a forged/reused/expired/mismatched
-            # state must never change status.
-            if not await self.consume_oauth_state(state, slug):
+            parsed = await self._consume_state_record(state)
+            if parsed is None or parsed.get("slug") != slug:
                 raise PluginConnectError(
                     "invalid_request", "The OAuth state is invalid or expired."
                 )
+            account_id = parsed.get("account_id", DEFAULT_ACCOUNT)
+            if not isinstance(account_id, str) or (
+                await self._state.get_account(slug, account_id) is None
+            ):
+                raise PluginConnectError(
+                    "invalid_request", "The OAuth state is invalid or expired."
+                )
+            if runtime.instance is None:
+                await self._load_code_in_place(record, runtime)
+            if runtime.instance is None:
+                raise PluginConnectError("not_loaded", "The plugin is not loaded.")
             if runtime.seal is not None and runtime.seal.is_set():
-                # A callback must not resurrect a generation retired by disconnect.
                 raise PluginConnectError(
                     "invalid_request", "The OAuth state is no longer valid."
                 )
 
-            # Retain the authorization code and the data-stored PKCE verifier
-            # before the hook runs: a plugin may log either, and neither lives in
-            # the secret namespace, so only retention makes them redactable.
-            await self._retain_pkce_verifier(slug, state)
+            await self._retain_pkce_verifier(slug, state, account_id)
             if code:
                 self.retain_secrets(slug, (code,))
 
-            assert self._host is not None  # guarded by loading_enabled
-            try:
-                result = await self._host.call(runtime, "on_oauth_result", code, state)
-            except asyncio.CancelledError:
-                raise
-            except PluginCallError as exc:
-                runtime.status = Status.ERROR
-                await self._log_safe(slug, exc.safe_message)
-                await self._set_auth_mode(slug, AuthMode.OAUTH.value)
-                await self._persist_status(slug, Status.ERROR)
-                await self._set_last_error(slug, exc.safe_message)
-            except Exception:
-                runtime.status = Status.ERROR
-                await self._log_safe(slug, "Plugin OAuth callback failed.")
-                await self._set_auth_mode(slug, AuthMode.OAUTH.value)
-                await self._persist_status(slug, Status.ERROR)
-                await self._set_last_error(slug, "Plugin OAuth callback failed.")
-            else:
-                await self._set_auth_mode(slug, AuthMode.OAUTH.value)
-                runtime.status = result.status
-                await self._persist_status(slug, result.status)
+            assert self._host is not None
+            with account_context(account_id):
+                try:
+                    result = await self._host.call(
+                        runtime, "on_oauth_result", code, state
+                    )
+                except asyncio.CancelledError:
+                    raise
+                except PluginCallError as exc:
+                    await self._log_safe(slug, exc.safe_message)
+                    await self._set_account_connection(
+                        slug,
+                        account_id,
+                        Status.ERROR,
+                        auth_mode=AuthMode.OAUTH.value,
+                        last_error=exc.safe_message,
+                    )
+                except Exception:
+                    await self._log_safe(slug, "Plugin OAuth callback failed.")
+                    await self._set_account_connection(
+                        slug,
+                        account_id,
+                        Status.ERROR,
+                        auth_mode=AuthMode.OAUTH.value,
+                        last_error="Plugin OAuth callback failed.",
+                    )
+                else:
+                    await self._set_account_connection(
+                        slug,
+                        account_id,
+                        result.status,
+                        auth_mode=AuthMode.OAUTH.value,
+                        last_error=None,
+                        reset_counters=result.status is Status.CONNECTED,
+                    )
 
-            # Retain the derived credentials immediately so a later snapshot
-            # failure cannot lose their redaction history.
             await self.retain_current_secrets(slug)
             await self._refresh_tools(runtime, record)
             await self._notify_runtime_change(slug, runtime)
             detail = await self.detail(slug)
             if detail is None:
                 raise PluginConnectError("not_found", "No such plugin.")
-            return detail
+            return await self._overlay_account_detail(detail, slug, account_id)
 
-    async def disconnect(self, slug: str) -> dict[str, Any]:
-        """Run ``on_disconnect``, wipe session secrets and reset mode/status.
-
-        Uses the same guards as :meth:`connect`. A failing ``on_disconnect`` is
-        logged with its safe message and never propagated (and never leaks plugin
-        text). All scoped secrets are deleted, including derived tokens and
-        ``core.api_key``, except the OAuth app-registration keys
-        (``core.oauth_client_id`` and ``core.oauth_client_secret``), which are
-        preserved so a later sign-in can reuse them without re-entry.
-        """
+    async def disconnect(
+        self, slug: str, *, account_id: str = DEFAULT_ACCOUNT
+    ) -> dict[str, Any]:
+        """Run ``on_disconnect``, wipe account secrets and reset its status."""
         if not is_valid_slug(slug):
             raise PluginConnectError("not_found", "No such plugin.")
         self._require_not_pending(slug)
@@ -1685,44 +2196,45 @@ class PluginManager:
             self._require_not_pending(slug)
             record = self._records.get(slug)
             runtime = record.runtime if record is not None else None
-            if (
-                not self.loading_enabled
-                or record is None
-                or runtime is None
-                or runtime.instance is None
-                or record.load_state != LOADED
-            ):
+            if not self.loading_enabled or record is None or runtime is None:
                 raise PluginConnectError("not_loaded", "The plugin is not loaded.")
+            await self._require_account(slug, account_id)
+            accounts = await self._account_rows(slug)
 
-            assert self._host is not None  # guarded by loading_enabled
-            try:
-                await self._host.call(runtime, "on_disconnect")
-            except asyncio.CancelledError:
-                raise
-            except PluginCallError as exc:
-                await self._log_safe(slug, exc.safe_message)
-            except Exception:
-                # Defensive: the host normalizes plugin failures, so this only
-                # guards a host-side bug without ever propagating plugin text.
-                await self._log_safe(slug, "Plugin disconnect failed.")
+            if runtime.instance is not None:
+                assert self._host is not None
+                with account_context(account_id):
+                    try:
+                        await self._host.call(runtime, "on_disconnect")
+                    except asyncio.CancelledError:
+                        raise
+                    except PluginCallError as exc:
+                        await self._log_safe(slug, exc.safe_message)
+                    except Exception:
+                        await self._log_safe(slug, "Plugin disconnect failed.")
+                if len(accounts) <= 1:
+                    self._retire_seal(runtime)
 
-            # Seal the retired generation now that ``on_disconnect`` has run, so
-            # a timed-out worker from the connected generation cannot recreate a
-            # secret or log the credential after the wipe below.
-            self._retire_seal(runtime)
-
-            # Capture the current secrets *before* the wipe: a plugin may have
-            # cached the credential in memory and echo it in a tool description
-            # returned by the post-wipe ``list_tools``, which current-secret
-            # redaction alone could no longer cover.
             snapshot = await self._secret_snapshot(slug)
             if snapshot:
                 self.retain_secrets(slug, snapshot)
 
-            await self._delete_secrets_except(slug, _DISCONNECT_PRESERVED_SECRETS)
-            runtime.status = Status.NOT_CONNECTED
-            await self._set_auth_mode(slug, None)
-            await self._persist_status(slug, Status.NOT_CONNECTED)
+            if self._storage is not None:
+                await self._storage.delete_secrets_except(
+                    slug, _DISCONNECT_PRESERVED_SECRETS, account_id=account_id
+                )
+            else:
+                await self._delete_secrets_except(
+                    slug, _DISCONNECT_PRESERVED_SECRETS, account_id=account_id
+                )
+            await self._set_account_connection(
+                slug,
+                account_id,
+                Status.NOT_CONNECTED,
+                auth_mode=None,
+                last_error=None,
+                reset_counters=True,
+            )
             await self._refresh_tools(
                 runtime,
                 record,
@@ -1733,7 +2245,7 @@ class PluginManager:
             detail = await self.detail(slug)
             if detail is None:
                 raise PluginConnectError("not_found", "No such plugin.")
-            return detail
+            return await self._overlay_account_detail(detail, slug, account_id)
 
     async def _meta_auth_mode(self, slug: str) -> str | None:
         mode = (await self._read_meta(slug)).get("auth_mode")
@@ -1742,7 +2254,7 @@ class PluginManager:
     async def _persist_status(self, slug: str, status: Status) -> None:
         meta = await self._read_meta(slug)
         meta["status"] = status.value if isinstance(status, Status) else "not_connected"
-        await self._redis.set(
+        await self._state.set(
             self._meta_key(slug),
             json.dumps(meta, separators=(",", ":"), sort_keys=True),
         )
@@ -1751,7 +2263,7 @@ class PluginManager:
         """Merge the selected auth mode into the persisted metadata."""
         meta = await self._read_meta(slug)
         meta["auth_mode"] = mode
-        await self._redis.set(
+        await self._state.set(
             self._meta_key(slug),
             json.dumps(meta, separators=(",", ":"), sort_keys=True),
         )
@@ -1792,7 +2304,7 @@ class PluginManager:
                 return None
             meta = await self._read_meta(slug)
             meta["multiplex_enabled"] = enabled
-            await self._redis.set(
+            await self._state.set(
                 self._meta_key(slug),
                 json.dumps(meta, separators=(",", ":"), sort_keys=True),
             )
@@ -1839,7 +2351,7 @@ class PluginManager:
         """Merge a safe ``last_error`` into the persisted metadata."""
         meta = await self._read_meta(slug)
         meta["last_error"] = message
-        await self._redis.set(
+        await self._state.set(
             self._meta_key(slug),
             json.dumps(meta, separators=(",", ":"), sort_keys=True),
         )
@@ -2066,8 +2578,8 @@ class PluginManager:
             old_package_bytes = await asyncio.to_thread(package_path.read_bytes)
         # Snapshot even a stale metadata/membership entry so a cancelled new
         # install does not destroy pre-existing owner state.
-        old_meta_raw = await self._redis.get(self._meta_key(slug))
-        old_member = slug in await self._redis.smembers(_CORE_PLUGINS_KEY)
+        old_meta_raw = await self._state.get(self._meta_key(slug))
+        old_member = slug in await self._state.smembers(_CORE_PLUGINS_KEY)
         old_record = self._records.get(slug)
         old_runtime = old_record.runtime if old_record is not None else None
         replacing = old_record is not None or old_package_bytes is not None
@@ -2130,7 +2642,7 @@ class PluginManager:
             state.meta_written = True
             await self._register_metadata(slug, validated.manifest, old_meta_raw)
             state.membership_written = True
-            await self._redis.sadd(_CORE_PLUGINS_KEY, slug)
+            await self._state.sadd(_CORE_PLUGINS_KEY, slug)
 
             self._records[slug] = record
             replaced_record = True
@@ -2327,21 +2839,21 @@ class PluginManager:
     ) -> None:
         if state.meta_written:
             if old_meta_raw is None:
-                await self._redis.delete(self._meta_key(slug))
+                await self._state.delete(self._meta_key(slug))
             else:
-                await self._redis.set(self._meta_key(slug), old_meta_raw)
+                await self._state.set(self._meta_key(slug), old_meta_raw)
         if state.meta_written or state.membership_written:
             if old_member:
-                await self._redis.sadd(_CORE_PLUGINS_KEY, slug)
+                await self._state.sadd(_CORE_PLUGINS_KEY, slug)
             else:
-                await self._redis.srem(_CORE_PLUGINS_KEY, slug)
+                await self._state.srem(_CORE_PLUGINS_KEY, slug)
 
     async def _restore_meta(self, slug: str, old_meta_raw: str | None) -> None:
         """Restore the metadata snapshot taken before a reload."""
         if old_meta_raw is None:
-            await self._redis.delete(self._meta_key(slug))
+            await self._state.delete(self._meta_key(slug))
         else:
-            await self._redis.set(self._meta_key(slug), old_meta_raw)
+            await self._state.set(self._meta_key(slug), old_meta_raw)
 
     async def _restore_meta_best_effort(
         self, slug: str, old_meta_raw: str | None
@@ -2463,7 +2975,7 @@ class PluginManager:
                 if old_record is not None and old_record.manifest is not None
                 else None
             )
-            old_meta_raw = await self._redis.get(self._meta_key(slug))
+            old_meta_raw = await self._state.get(self._meta_key(slug))
             # Keep the pre-reload extraction until the commit decision is known:
             # on ``uncertain`` it moves into the pending journal as ``old_dir``.
             backup_dir = await self._replace_extracted(
@@ -2661,45 +3173,36 @@ class PluginManager:
                 record.load_state = UNLOADING
 
     async def _delete_redis_state(self, slug: str) -> None:
-        await self._redis.srem(_CORE_PLUGINS_KEY, slug)
-        await self._redis.delete(
+        await self._state.srem(_CORE_PLUGINS_KEY, slug)
+        await self._state.delete(
             self._meta_key(slug),
             f"core:logs:{slug}",
+            f"{_TOOLS_CACHE_PREFIX}{slug}:tools",
         )
-        # The trailing delimiter makes this exact to the slug: the pattern for
-        # ``foo`` cannot match ``plugin:foobar:...``.
-        await self._delete_scanned(f"plugin:{slug}:*")
-        await self._delete_oauth_states(slug)
-
-    async def _delete_scanned(self, pattern: str) -> None:
-        keys = [key async for key in self._redis.scan_iter(match=pattern)]
+        await self._state.plugin_delete_all(slug)
+        await self._state.delete_oauth_states(slug)
+        await self._state.delete_all_accounts(slug)
+        keys = [key async for key in self._state.scan_iter(match=f"plugin:{slug}:*")]
         for start in range(0, len(keys), 100):
             batch = keys[start : start + 100]
             if batch:
-                await self._redis.delete(*batch)
+                await self._state.delete(*batch)
 
     async def _delete_secrets_except(
-        self, slug: str, keep: frozenset[str]
+        self, slug: str, keep: frozenset[str], account_id: str = DEFAULT_ACCOUNT
     ) -> None:
-        """Delete ``slug``'s scoped secrets except the named credential keys."""
+        """Delete ``slug``'s account secrets except the named credential keys."""
         prefix = f"plugin:{slug}:secret:"
         protected = {prefix + name for name in keep}
-        keys = [key async for key in self._redis.scan_iter(match=f"{prefix}*")]
+        keys = [key async for key in self._state.scan_iter(match=f"{prefix}*")]
         victims = [key for key in keys if key not in protected]
         for start in range(0, len(victims), 100):
             batch = victims[start : start + 100]
             if batch:
-                await self._redis.delete(*batch)
+                await self._state.delete(*batch)
 
     async def _delete_oauth_states(self, slug: str) -> None:
-        keys = [
-            key async for key in self._redis.scan_iter(match=f"{_OAUTH_STATE_PREFIX}*")
-        ]
-        for key in keys:
-            raw = await self._redis.get(key)
-            state = _parse_json_object(raw)
-            if state is not None and state.get("slug") == slug:
-                await self._redis.delete(key)
+        await self._state.delete_oauth_states(slug)
 
     # --- accessors ------------------------------------------------------
 
@@ -2739,13 +3242,21 @@ class PluginManager:
                 runtimes.append(runtime)
         return runtimes
 
-    async def read_health(self, slug: str) -> dict[str, Any]:
-        """Return the persisted health metadata for ``slug``.
-
-        Missing or malformed metadata is normalized to the empty-meta shape
-        (``not_connected``, zero counts, no ping/error).
-        """
-        return await self._read_meta(slug)
+    async def read_health(
+        self, slug: str, *, account_id: str = DEFAULT_ACCOUNT
+    ) -> dict[str, Any]:
+        """Return health metadata for one account (default mirrors legacy meta)."""
+        meta = await self._read_meta(slug)
+        row = await self._state.get_account(slug, account_id)
+        if row is not None:
+            meta["status"] = str(row.get("status") or "not_connected")
+            meta["fail_count"] = _coerce_int(row.get("fail_count"))
+            meta["transient_error_count"] = _coerce_int(
+                row.get("transient_error_count")
+            )
+            meta["last_ping_at"] = row.get("last_ping_at")
+            meta["last_error"] = row.get("last_error")
+        return meta
 
     async def apply_health(
         self,
@@ -2756,37 +3267,44 @@ class PluginManager:
         transient_error_count: int,
         last_ping_at: str | None,
         last_error: str | None,
+        account_id: str = DEFAULT_ACCOUNT,
     ) -> None:
-        """Merge one health observation into persisted metadata and the runtime.
-
-        The persisted key keeps the existing ``core:plugin:{slug}:meta`` shape,
-        preserving unrelated fields (version, installed_at, auth_mode). The
-        in-memory runtime, when it is still the current generation, mirrors the
-        same status/counts so later manager operations observe consistent state.
-        A slug that is no longer registered is ignored rather than recreated.
-        """
+        """Merge one health observation into the account and legacy meta."""
         if not is_valid_slug(slug) or slug not in self._records:
             return
         status_value = status.value if isinstance(status, Status) else str(status)
         fail_value = max(0, fail_count)
         transient_value = max(0, transient_error_count)
-        meta = await self._read_meta(slug)
-        meta["status"] = status_value
-        meta["fail_count"] = fail_value
-        meta["transient_error_count"] = transient_value
-        meta["last_ping_at"] = last_ping_at
-        meta["last_error"] = last_error
-        await self._redis.set(
-            self._meta_key(slug),
-            json.dumps(meta, separators=(",", ":"), sort_keys=True),
+        await self._state.ensure_default_account(slug)
+        await self._state.update_account_state(
+            slug,
+            account_id,
+            status=status_value,
+            fail_count=fail_value,
+            transient_error_count=transient_value,
+            last_ping_at=last_ping_at,
+            last_error=last_error,
         )
+        if account_id == DEFAULT_ACCOUNT:
+            meta = await self._read_meta(slug)
+            meta["status"] = status_value
+            meta["fail_count"] = fail_value
+            meta["transient_error_count"] = transient_value
+            meta["last_ping_at"] = last_ping_at
+            meta["last_error"] = last_error
+            await self._state.set(
+                self._meta_key(slug),
+                json.dumps(meta, separators=(",", ":"), sort_keys=True),
+            )
         record = self._records.get(slug)
         runtime = record.runtime if record is not None else None
         if runtime is not None:
             with contextlib.suppress(ValueError):
+                runtime.account_statuses[account_id] = Status(status_value)
+            if account_id == DEFAULT_ACCOUNT:
                 runtime.status = Status(status_value)
-            runtime.fail_count = fail_value
-            runtime.transient_error_count = transient_value
+                runtime.fail_count = fail_value
+                runtime.transient_error_count = transient_value
 
     async def log_health(
         self, slug: str, message: str, *, level: str = "info"
@@ -2857,6 +3375,7 @@ class PluginManager:
             "multiplex_enabled": meta.get("multiplex_enabled") is not False,
             "tools": [dict(tool) for tool in record.tools],
             "secret_names": await self._secret_names(slug),
+            "accounts": await self._detail_accounts(slug),
             "callback_url": self._callback_url(slug),
             "endpoint": self._endpoint_url(slug),
             "endpoint_url": self._endpoint_url(slug),
@@ -2867,6 +3386,10 @@ class PluginManager:
             "last_ping_at": meta.get("last_ping_at"),
             "last_error": await self._redact(slug, meta.get("last_error")),
         }
+
+    async def _detail_accounts(self, slug: str) -> list[dict[str, Any]]:
+        rows = await self._account_rows(slug)
+        return [await self._account_public_view(slug, row) for row in rows]
 
     async def _summary(self, record: PluginRecord) -> dict[str, Any]:
         meta = await self._read_meta(record.slug)
@@ -2915,7 +3438,7 @@ class PluginManager:
         return tuple(str(warning) for warning in validated.warnings)
 
     async def _read_meta(self, slug: str) -> dict[str, Any]:
-        raw = await self._redis.get(self._meta_key(slug))
+        raw = await self._state.get(self._meta_key(slug))
         parsed = _parse_json_object(raw)
         if parsed is None:
             return dict(_EMPTY_META)
@@ -2925,13 +3448,14 @@ class PluginManager:
 
     async def _ensure_meta(self, manifest: Manifest) -> None:
         slug = manifest.name
-        raw = await self._redis.get(self._meta_key(slug))
+        raw = await self._state.get(self._meta_key(slug))
         existing = _parse_json_object(raw)
         meta = self._build_meta(manifest, existing)
-        await self._redis.set(
+        await self._state.set(
             self._meta_key(slug),
             json.dumps(meta, separators=(",", ":"), sort_keys=True),
         )
+        await self._state.ensure_default_account(slug)
 
     async def _register_metadata(
         self,
@@ -2941,7 +3465,7 @@ class PluginManager:
     ) -> None:
         existing = _parse_json_object(old_meta_raw)
         meta = self._build_meta(manifest, existing)
-        await self._redis.set(
+        await self._state.set(
             self._meta_key(slug),
             json.dumps(meta, separators=(",", ":"), sort_keys=True),
         )
@@ -3001,13 +3525,13 @@ class PluginManager:
                 )
         prefix = f"plugin:{slug}:secret:"
         names: list[str] = []
-        async for key in self._redis.scan_iter(match=f"{prefix}*"):
+        async for key in self._state.scan_iter(match=f"{prefix}*"):
             if key.startswith(prefix):
                 names.append(key[len(prefix) :])
         return sorted(names)
 
     async def _recent_logs(self, slug: str, limit: int = _LOG_LIMIT) -> list[dict[str, Any]]:
-        raw_entries = await self._redis.lrange(
+        raw_entries = await self._state.lrange(
             f"core:logs:{slug}", 0, max(0, limit) - 1
         )
         entries: list[dict[str, Any]] = []
@@ -3084,11 +3608,11 @@ class PluginManager:
         # member. Clearing the set when no packages remain keeps Redis from
         # retaining stale slugs after external package removal.
         installed = set(self._records)
-        current = await self._redis.smembers(_CORE_PLUGINS_KEY)
+        current = await self._state.smembers(_CORE_PLUGINS_KEY)
         for stale in sorted(current - installed):
-            await self._redis.srem(_CORE_PLUGINS_KEY, stale)
+            await self._state.srem(_CORE_PLUGINS_KEY, stale)
         for slug in sorted(installed):
-            await self._redis.sadd(_CORE_PLUGINS_KEY, slug)
+            await self._state.sadd(_CORE_PLUGINS_KEY, slug)
 
     # --- paths and filesystem helpers ----------------------------------
 

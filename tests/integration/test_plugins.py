@@ -21,7 +21,7 @@ from starlette.requests import Request
 from custom_mcp.api import plugins as plugins_api
 from custom_mcp.config import Settings
 from custom_mcp.main import create_app
-from custom_mcp.storage.redis_client import AsyncRedis, SyncRedis
+from custom_mcp.storage.state import AsyncStateStore, StateStore
 from tests.helpers import (
     PLUGIN_SOURCE,
     TEST_BASE_URL,
@@ -103,7 +103,7 @@ async def _import(
 async def test_import_list_and_detail(
     plugin_client: httpx.AsyncClient,
     settings: Settings,
-    redis_async: AsyncRedis,
+    state_async: AsyncStateStore,
 ) -> None:
     zip_bytes = build_plugin_zip(
         slug="demo", version="1.2.3", display_name="Demo Plugin", description="Demo"
@@ -133,7 +133,7 @@ async def test_import_list_and_detail(
     assert (data_dir / "packages" / "demo.zip").read_bytes() == zip_bytes
     assert (data_dir / "plugins" / "demo" / "plugin.py").read_text() == PLUGIN_SOURCE
 
-    meta = json.loads(await redis_async.get(META_KEY) or "{}")
+    meta = json.loads(await state_async.get(META_KEY) or "{}")
     assert meta["version"] == "1.2.3"
     assert meta["auth_mode"] is None
     assert meta["status"] == "not_connected"
@@ -141,7 +141,7 @@ async def test_import_list_and_detail(
     assert meta["transient_error_count"] == 0
     assert meta["last_ping_at"] is None
     assert meta["last_error"] is None
-    assert await redis_async.smembers("core:plugins") == {"demo"}
+    assert await state_async.smembers("core:plugins") == {"demo"}
 
     listing = await plugin_client.get("/api/plugins", headers=AUTH)
     assert listing.status_code == 200
@@ -171,7 +171,7 @@ async def test_nested_zip_import(plugin_client: httpx.AsyncClient) -> None:
 
 
 async def test_import_exposes_warnings_but_not_secret_values(
-    plugin_client: httpx.AsyncClient, redis_async: AsyncRedis
+    plugin_client: httpx.AsyncClient, state_async: AsyncStateStore
 ) -> None:
     response = await _import(
         plugin_client, build_plugin_zip(extra_files={"extra.py": "import numpy\n"})
@@ -180,7 +180,7 @@ async def test_import_exposes_warnings_but_not_secret_values(
     assert response.json()["warnings"]
     assert "numpy" in " ".join(response.json()["warnings"])
 
-    await redis_async.set("plugin:demo:secret:api_token", "do-not-leak-this-value")
+    await state_async.set("plugin:demo:secret:api_token", "do-not-leak-this-value")
     detail = await plugin_client.get("/api/plugins/demo", headers=AUTH)
     assert detail.status_code == 200
     assert detail.json()["secret_names"] == ["api_token"]
@@ -207,13 +207,13 @@ async def test_query_mode_replace_updates_package(
 
 
 async def test_query_mode_invalid_returns_422_and_writes_nothing(
-    plugin_client: httpx.AsyncClient, settings: Settings, redis_async: AsyncRedis
+    plugin_client: httpx.AsyncClient, settings: Settings, state_async: AsyncStateStore
 ) -> None:
     response = await _import(plugin_client, build_plugin_zip(), query_mode="sideways")
     assert response.status_code == 422
     assert response.json()["error"]["code"] == "invalid_request"
     assert list((Path(settings.DATA_DIR) / "packages").iterdir()) == []
-    assert await redis_async.smembers("core:plugins") == set()
+    assert await state_async.smembers("core:plugins") == set()
 
 
 async def test_query_mode_takes_precedence_over_form(
@@ -230,15 +230,15 @@ async def test_query_mode_takes_precedence_over_form(
 
 
 async def test_replace_preserves_data_and_secrets(
-    plugin_client: httpx.AsyncClient, redis_async: AsyncRedis
+    plugin_client: httpx.AsyncClient, state_async: AsyncStateStore
 ) -> None:
     assert (await _import(plugin_client, build_plugin_zip(version="1.0.0"))).status_code == 201
-    meta = json.loads(await redis_async.get(META_KEY) or "{}")
+    meta = json.loads(await state_async.get(META_KEY) or "{}")
     meta["auth_mode"] = "api_key"
     meta["installed_at"] = "2020-01-01T00:00:00+00:00"
-    await redis_async.set(META_KEY, json.dumps(meta))
-    await redis_async.set("plugin:demo:data:counter", "7")
-    await redis_async.set("plugin:demo:secret:token", "keep-this-secret")
+    await state_async.set(META_KEY, json.dumps(meta))
+    await state_async.set("plugin:demo:data:counter", "7")
+    await state_async.set("plugin:demo:secret:token", "keep-this-secret")
 
     replacement = build_plugin_zip(
         version="2.0.0", plugin_source=PLUGIN_SOURCE + "\n# version two\n"
@@ -248,19 +248,19 @@ async def test_replace_preserves_data_and_secrets(
     assert response.json()["manifest"]["version"] == "2.0.0"
     assert response.json()["auth_mode"] == "api_key"
 
-    updated = json.loads(await redis_async.get(META_KEY) or "{}")
+    updated = json.loads(await state_async.get(META_KEY) or "{}")
     assert updated["version"] == "2.0.0"
     assert updated["auth_mode"] == "api_key"
     assert updated["installed_at"] == "2020-01-01T00:00:00+00:00"
-    assert await redis_async.get("plugin:demo:data:counter") == "7"
-    assert await redis_async.get("plugin:demo:secret:token") == "keep-this-secret"
+    assert await state_async.get("plugin:demo:data:counter") == "7"
+    assert await state_async.get("plugin:demo:secret:token") == "keep-this-secret"
 
 
 # --- invalid requests -------------------------------------------------------
 
 
 async def test_invalid_archive_returns_422_and_writes_nothing(
-    plugin_client: httpx.AsyncClient, settings: Settings, redis_async: AsyncRedis
+    plugin_client: httpx.AsyncClient, settings: Settings, state_async: AsyncStateStore
 ) -> None:
     response = await _import(plugin_client, b"not a zip archive")
     assert response.status_code == 422
@@ -270,8 +270,8 @@ async def test_invalid_archive_returns_422_and_writes_nothing(
     data_dir = Path(settings.DATA_DIR)
     assert list((data_dir / "packages").iterdir()) == []
     assert list((data_dir / "plugins").iterdir()) == []
-    assert await redis_async.smembers("core:plugins") == set()
-    assert await redis_async.get(META_KEY) is None
+    assert await state_async.smembers("core:plugins") == set()
+    assert await state_async.get(META_KEY) is None
 
 
 @pytest.mark.parametrize(
@@ -289,7 +289,7 @@ async def test_invalid_archive_returns_422_and_writes_nothing(
 async def test_invalid_plugin_reasons_are_precise(
     plugin_client: httpx.AsyncClient,
     settings: Settings,
-    redis_async: AsyncRedis,
+    state_async: AsyncStateStore,
     data: bytes,
     fragment: str,
 ) -> None:
@@ -299,7 +299,7 @@ async def test_invalid_plugin_reasons_are_precise(
     assert error["code"] == "invalid_plugin"
     assert fragment.lower() in error["message"].lower()
     assert list((Path(settings.DATA_DIR) / "packages").iterdir()) == []
-    assert await redis_async.smembers("core:plugins") == set()
+    assert await state_async.smembers("core:plugins") == set()
 
 
 async def test_missing_file_returns_422(plugin_client: httpx.AsyncClient) -> None:
@@ -324,19 +324,19 @@ async def test_too_many_files_returns_422(plugin_client: httpx.AsyncClient) -> N
 
 
 async def test_unknown_mode_returns_422_and_writes_nothing(
-    plugin_client: httpx.AsyncClient, settings: Settings, redis_async: AsyncRedis
+    plugin_client: httpx.AsyncClient, settings: Settings, state_async: AsyncStateStore
 ) -> None:
     response = await _import(plugin_client, build_plugin_zip(), mode="sideways")
     assert response.status_code == 422
     assert response.json()["error"]["code"] == "invalid_request"
     assert list((Path(settings.DATA_DIR) / "packages").iterdir()) == []
-    assert await redis_async.smembers("core:plugins") == set()
+    assert await state_async.smembers("core:plugins") == set()
 
 
 async def test_oversized_upload_returns_413(
     settings: Settings,
-    redis_async: AsyncRedis,
-    redis_sync: SyncRedis,
+    state_async: AsyncStateStore,
+    state_sync: StateStore,
     tmp_path: Path,
 ) -> None:
     small_settings = Settings.from_env(
@@ -347,8 +347,8 @@ async def test_oversized_upload_returns_413(
     )
     app = create_app(
         settings=small_settings,
-        redis_async=redis_async,
-        redis_sync=redis_sync,
+        state_async=state_async,
+        state_sync=state_sync,
     )
     async with _running(app) as client:
         response = await _import(client, b"x" * 1_500_000)
@@ -453,16 +453,16 @@ async def test_unknown_slug_detail_is_404(plugin_client: httpx.AsyncClient) -> N
 async def test_delete_removes_only_target_state(
     plugin_client: httpx.AsyncClient,
     settings: Settings,
-    redis_async: AsyncRedis,
+    state_async: AsyncStateStore,
 ) -> None:
     assert (await _import(plugin_client, build_plugin_zip(slug="foo"))).status_code == 201
     assert (
         await _import(plugin_client, build_plugin_zip(slug="foobar"))
     ).status_code == 201
-    await redis_async.set("plugin:foo:data:key", "foo")
-    await redis_async.set("plugin:foo:secret:token", "foo-secret")
-    await redis_async.set("plugin:foobar:data:key", "foobar")
-    await redis_async.set("core:session:keep", "{}")
+    await state_async.set("plugin:foo:data:key", "foo")
+    await state_async.set("plugin:foo:secret:token", "foo-secret")
+    await state_async.set("plugin:foobar:data:key", "foobar")
+    await state_async.set("core:session:keep", "{}")
 
     response = await plugin_client.delete("/api/plugins/foo", headers=AUTH)
     assert response.status_code == 204
@@ -472,12 +472,12 @@ async def test_delete_removes_only_target_state(
     assert not (data_dir / "packages" / "foo.zip").exists()
     assert not (data_dir / "plugins" / "foo").exists()
     assert (data_dir / "packages" / "foobar.zip").exists()
-    assert await redis_async.get("plugin:foo:data:key") is None
-    assert await redis_async.get("plugin:foo:secret:token") is None
-    assert await redis_async.get("core:plugin:foo:meta") is None
-    assert await redis_async.get("plugin:foobar:data:key") == "foobar"
-    assert await redis_async.get("core:session:keep") is not None
-    assert await redis_async.smembers("core:plugins") == {"foobar"}
+    assert await state_async.get("plugin:foo:data:key") is None
+    assert await state_async.get("plugin:foo:secret:token") is None
+    assert await state_async.get("core:plugin:foo:meta") is None
+    assert await state_async.get("plugin:foobar:data:key") == "foobar"
+    assert await state_async.get("core:session:keep") is not None
+    assert await state_async.smembers("core:plugins") == {"foobar"}
 
     assert (
         await plugin_client.get("/api/plugins/foo", headers=AUTH)
@@ -507,8 +507,8 @@ async def test_api_requires_authentication(plugin_client: httpx.AsyncClient) -> 
 async def test_lifespan_restart_reextracts_original_bytes(
     app: Starlette,
     settings: Settings,
-    redis_async: AsyncRedis,
-    redis_sync: SyncRedis,
+    state_async: AsyncStateStore,
+    state_sync: StateStore,
 ) -> None:
     zip_bytes = build_plugin_zip(version="4.0.0")
     async with _running(app) as client:
@@ -520,12 +520,15 @@ async def test_lifespan_restart_reextracts_original_bytes(
     # A real restart builds a fresh app (a new host/executor) over the same
     # Redis and data directory.
     restarted = create_app(
-        settings=settings, redis_async=redis_async, redis_sync=redis_sync
+        settings=settings, state_async=state_async, state_sync=state_sync
     )
     async with _running(restarted) as client:
         detail = await client.get("/api/plugins/demo", headers=AUTH)
         assert detail.status_code == 200
         assert detail.json()["manifest"]["version"] == "4.0.0"
+        assert detail.json()["load_state"] == "unloaded"
+        await restarted.state.plugin_manager.ensure_loaded("demo")
+        detail = await client.get("/api/plugins/demo", headers=AUTH)
         assert detail.json()["load_state"] == "loaded"
 
     assert extracted.read_text() == PLUGIN_SOURCE
@@ -553,7 +556,7 @@ async def test_startup_shows_invalid_packages_as_load_failed(
 
 
 async def test_multiplex_defaults_true_and_toggles(
-    plugin_client: httpx.AsyncClient, redis_async: AsyncRedis
+    plugin_client: httpx.AsyncClient, state_async: AsyncStateStore
 ) -> None:
     assert (await _import(plugin_client, build_plugin_zip())).status_code == 201
 
@@ -568,7 +571,7 @@ async def test_multiplex_defaults_true_and_toggles(
     assert response.status_code == 200
     assert response.headers["cache-control"] == "no-store"
     assert response.json()["multiplex_enabled"] is False
-    meta = json.loads(await redis_async.get(META_KEY) or "{}")
+    meta = json.loads(await state_async.get(META_KEY) or "{}")
     assert meta["multiplex_enabled"] is False
     detail = (await plugin_client.get("/api/plugins/demo", headers=AUTH)).json()
     assert detail["multiplex_enabled"] is False

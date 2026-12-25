@@ -2,23 +2,24 @@
 
 Custom MCP gateway.
 
-The project foundation (Phase 0: configuration, authentication, Redis wiring and
-tests), the plugin SDK/packaging/registry (Phase 1), the off-event-loop lifecycle
-host (Phase 2), the streamable-HTTP MCP adapter and dynamic router (Phase 3),
-API-key connect/disconnect with the `apikey_demo` example (Phase 4), the static
-dashboard (Phase 5) and portable backup/restore with the dashboard settings area
-(Phase 6) are complete:
+The project foundation (configuration, authentication, SQLite state storage and
+tests), the plugin SDK/packaging/registry, the off-event-loop lifecycle host,
+the streamable-HTTP MCP adapter and dynamic router, API-key/OAuth connect,
+multi-account support, the static dashboard, portable backup/restore, resource
+limits and lazy plugin loading are complete:
 
 - `POST /api/plugins/import` (multipart, `mode=reject|replace`) validates,
   stores and loads the package. A valid but unrunnable package is still
   accepted (201) and surfaced as `load_failed`.
 - `GET /api/plugins` and `GET /api/plugins/{slug}` expose `load_state`
-  (`loading`/`loaded`/`load_failed`/`unloading`), redacted errors, cached tool
-  schemas, and credential key names only.
+  (`unloaded`/`loading`/`loaded`/`load_failed`/`unloading`), redacted errors,
+  cached tool schemas, accounts with label/note/status and credential key names
+  only.
 - `GET /api/plugins/{slug}/logs?limit=N` returns the newest redacted log entries
   (default 50, clamped to 200).
-- `POST /api/plugins/{slug}/connect` and `/disconnect` select an auth mode,
-  store or wipe credentials and run the plugin hooks.
+- `POST /api/plugins/{slug}/connect` and `/disconnect` act on the `default`
+  account. Account endpoints under `/api/plugins/{slug}/accounts` create, list,
+  update, delete, connect, disconnect and ping accounts (`id`, `label`, `note`).
 - `POST /api/plugins/{slug}/reload` re-extracts the stored package, unloads the
   old runtime and loads a fresh generation.
 - `DELETE /api/plugins/{slug}` shuts the plugin down (never `on_disconnect`) and
@@ -59,12 +60,12 @@ return details.map(d => ({id: d.id, title: d.title}));
   logs and the list of calls already completed (`{name, ok}`). They are never
   retried automatically.
 
-Saved results live in Redis at `core:result:{id}` (TTL, excluded from backups).
-`call_tool` accepts `save: true` and expands `{"$ref": "res_x.items.0.id"}`
-values before schema validation. Limits (environment variables, defaults):
-`SCRIPT_TIMEOUT_SECONDS=60` (whole run), `SCRIPT_CPU_SECONDS=5`,
-`SCRIPT_MEMORY_MB=64`, `SCRIPT_MAX_CALLS=100`, `SCRIPT_MAX_CONCURRENT=4`,
-`RESULT_TTL_SECONDS=3600`, `RESULT_MAX_KB=1024`.
+Saved results live in SQLite (`core:result:{id}`) with a TTL and a global size
+cap (`RESULT_TOTAL_MAX_MB=500`). `call_tool` accepts `save: true` and expands
+`{"$ref": "res_x.items.0.id"}` values before schema validation. Limits
+(environment variables, defaults): `SCRIPT_TIMEOUT_SECONDS=60` (whole run),
+`SCRIPT_CPU_SECONDS=5`, `SCRIPT_MEMORY_MB=32`, `SCRIPT_MAX_CALLS=100`,
+`SCRIPT_MAX_CONCURRENT=1`, `RESULT_TTL_SECONDS=3600`, `RESULT_MAX_KB=1024`.
 - `GET /api/backup` streams a portable backup ZIP (optionally filtered with
   `?plugins=a,b`) and `POST /api/restore` imports one (multipart `file`,
   `mode=skip|replace`, optional `slugs=a,b`); see
@@ -79,12 +80,12 @@ credentials. Connect failures keep the plugin `loaded` with a connection
 
 ## Health checks and connection state
 
-A background scheduler pings every **loaded** plugin whose persisted status is
-`connected` or `auth_expired`; `not_connected`, `oauth_required`, `error` and
-`load_failed` plugins are never probed. Cycles run every
-`PING_INTERVAL_SECONDS` (default 60), never overlap, and ping plugins
-concurrently so one hung worker does not block another. Each ping (and each
-`auth_expired` refresh) is bounded by `PING_TIMEOUT_SECONDS` (default 10)
+Status, failure counters and last-ping time are **per account**. A slow jittered
+background timer (default `PING_INTERVAL_SECONDS=900`) checks one account at a
+time with a timeout; on-demand checks are also exposed
+(`POST /api/plugins/{slug}/accounts/{account}/ping`). A failure on one account
+never changes another. Each ping (and each `auth_expired` refresh) is bounded by
+`PING_TIMEOUT_SECONDS` (default 10)
 including any time spent waiting for a free per-plugin capacity slot, so a
 plugin saturated by in-flight tool calls fails into a health observation at the
 deadline instead of stalling the rest of the cycle.
@@ -101,8 +102,9 @@ deadline instead of stalling the rest of the cycle.
 - At `PING_FAIL_THRESHOLD` (default 3) hard failures set the status to
   `not_connected` (or `auth_expired` when the cause is a failed refresh).
 
-Every attempt persists `last_ping_at` and the health metadata in
-`core:plugin:{slug}:meta`, and status transitions and hard failures are logged.
+Every attempt persists per-account `last_ping_at` and health metadata (the
+default account also mirrors legacy `core:plugin:{slug}:meta`), and status
+transitions and hard failures are logged.
 A result is discarded if its runtime was replaced or the plugin was disconnected
 while the ping was in flight, so health checks cannot undo a lifecycle action.
 
@@ -133,10 +135,11 @@ and exchanges the code.
 - **Callback.** The public, slug-bound route
   `GET /mcp/{slug}/oauth/callback?code=...&state=...` (also `error=...`) is
   registered before the `/mcp` catchall, so a provider redirect never needs the
-  owner bearer. It validates and **consumes** `state` exactly once via Redis
-  `GETDEL` (`core:oauth_state:{state}` = `{slug, created_at}`, `EX 600`), calls
-  `on_oauth_result(code, state)` under the lifecycle lock, persists the status
-  and re-lists tools. It then `303`-redirects **only** to the fixed relative
+  owner bearer. It validates and **consumes** `state` exactly once via an atomic
+  `getdel` (`core:oauth_state:{state}` = `{slug, account_id, created_at}`,
+  `EX 600`), calls `on_oauth_result(code, state)` in that account's context under
+  the lifecycle lock, persists the per-account status and re-lists tools. The
+  redirect URI is unchanged for all accounts. It then `303`-redirects **only** to the fixed relative
   `/#/plugins/{slug}?oauth=success|failed`; an unknown slug is `404`.
 - **State safety.** The state is single-use and bound to its path slug: a
   missing, forged, replayed, expired or slug-mismatched state — and a
@@ -175,13 +178,58 @@ uv run ruff check .
 uv run mypy
 ```
 
+## Multi-account plugins and accounts
+
+Each plugin has one instance and one or more accounts (`id` matching
+`^[a-z0-9][a-z0-9-]{0,39}$`, unique per plugin) with a label, note and auth mode.
+Credentials that existed before multi-account support belong to the `default`
+account. The agent selects an account at call time: the core injects an
+`account` argument into every exposed tool schema (or `mcp_account` if the tool
+already declares `account`, never overwriting plugin arguments). With one
+account the argument is optional; with several it is required and tool
+descriptions list each id, label and note. Missing/unknown values return a
+structured error listing valid ids. The argument is removed before validating
+against the plugin's original schema and invoking it. This applies to
+`/mcp/{slug}/`, `call_tool`, `search_tool` and `callTool` inside `run_script`.
+
+Account endpoints: `GET/POST /api/plugins/{slug}/accounts`,
+`PATCH/PUT/DELETE /api/plugins/{slug}/accounts/{account}`, and
+`POST /api/plugins/{slug}/accounts/{account}/connect|disconnect|ping`. Existing
+`/connect` and `/disconnect` act on `default`. Credentials are encrypted with
+AES-256-GCM at rest; API responses show key names only. Active account is a
+per-call `contextvars` value (never stored on the plugin object); lifecycle
+hooks run in an account context. Example plugins key any per-account state by
+`ctx.account_id` (see [SDK_CONTRACT.md](SDK_CONTRACT.md)).
+
+## Resource limits and lazy loading
+
+Plugins load on first use; startup extracts packages and mounts cached tool
+schemas without importing plugin code, so listing and `search_tool` do not load
+plugins. Idle plugins unload after `PLUGIN_IDLE_SECONDS=300` (never while a call
+is in flight), with memory delta logged. Tool admission allows
+`MAX_TOOL_CALLS=2` running plus `TOOL_QUEUE_MAX=8` waiting for
+`TOOL_QUEUE_WAIT_SECONDS=10`, then returns a retryable `[busy]` error. Calls
+inside a running script belong to the script slot, bypass the global queue and
+run at most two in parallel. `MEMORY_SOFT_LIMIT_MB` defaults to 80% of the
+container cgroup limit or 400; above it the app unloads idle plugins, then
+refuses new scripts, then returns busy for new calls.
+
 ## Running
 
 ```bash
 export MCP_SECRET="a-strong-secret-value"
+export CREDENTIALS_MASTER_KEY="$(python -c 'import base64,secrets; print(base64.urlsafe_b64encode(secrets.token_bytes(32)).decode())')"
 export BASE_URL="https://mcp.example.com"
+export DATA_DIR="./data"
 uv run custom-mcp
 ```
+
+`CREDENTIALS_MASTER_KEY` is required and has no default; keep an offline copy
+outside `DATA_DIR`. Losing it loses every credential. The app removes it from the
+environment after startup, but plugins remain trusted in-process code and can
+read other environment variables (there is no sandbox). Single instance/one
+uvicorn worker only; startup fails if another process holds
+`DATA_DIR/instance.lock` or `DATA_DIR` is not writable.
 
 ## Writing a plugin
 
@@ -318,33 +366,41 @@ The exact SDK signatures are in [SDK_CONTRACT.md](SDK_CONTRACT.md).
 
 ## Deployment
 
-The repository ships a non-root `Dockerfile` and a `docker-compose.yml` with a
-private, AOF-persistent Redis. The full operator walkthrough — build, Compose,
-an HTTPS nginx reverse proxy with MCP streaming buffering disabled, volumes,
-backup, upgrades and logs — is in
+The repository ships a non-root `Dockerfile` and a single-service
+`docker-compose.yml` with no Redis: persistent SQLite state, plugin packages
+and extracted code live on the `/data` block volume, with 512 MB/0.2 CPU limits
+and one uvicorn worker. The full operator walkthrough — build, Compose, an HTTPS
+nginx reverse proxy with MCP streaming buffering disabled, volumes, backup,
+upgrade from Redis, master-key handling and logs — is in
 [docs/DEPLOYMENT.md](docs/DEPLOYMENT.md).
 
 ```bash
 docker build -t custom-mcp .
-cp .env.example .env          # set MCP_SECRET and BASE_URL
+cp .env.example .env          # set MCP_SECRET, BASE_URL and CREDENTIALS_MASTER_KEY
 docker compose up -d --build
 curl -fsS http://127.0.0.1:8000/healthz   # {"status":"ok"}
 ```
 
-`MCP_SECRET` (at least 16 characters) and `BASE_URL` (a bare `http(s)` origin)
-are required; the service fails fast at startup without them. The health
-endpoint is `GET /healthz`.
+`MCP_SECRET` (at least 16 characters), `CREDENTIALS_MASTER_KEY` (32-byte key as
+base64/64-hex) and `BASE_URL` (a bare `http(s)` origin) are required; the
+service fails fast at startup without them, if existing credentials cannot be
+decrypted, if `DATA_DIR` is not writable, if more than one worker is configured,
+or if another process holds the instance lock. The health endpoint is
+`GET /healthz`.
 
 **Before going to production, note these explicitly:**
 
-- Redis with no persistence **loses all credentials and sessions on restart**;
-  the Compose volume `redis-data` enables AOF to prevent that.
-- Plugins are **trusted in-process code** and can read the environment
-  (including `MCP_SECRET`). Only install plugins you trust.
-- Backups produced by `/api/backup` are **PLAINTEXT** and contain credentials —
-  treat the file like a password.
-- **NEVER expose Redis publicly.** It has no auth configured by the app; keep it
-  on the private network.
+- **Losing `CREDENTIALS_MASTER_KEY` loses every credential.** Store it in the
+  platform secret settings and an offline copy outside `/data`. Never commit it;
+  no default key exists.
+- Plugins are **trusted in-process code** and can read the remaining environment
+  (`MCP_SECRET`, `DATA_DIR`, ...). The master key is removed from `os.environ` at
+  startup, but there is no sandbox. Only install plugins you trust.
+- New backups keep secrets encrypted but contain account metadata/plaintext
+  plugin data; legacy v1 backups are plaintext. Treat every backup as sensitive.
+- **Single instance only.** Do not run multiple replicas or uvicorn workers; one
+  process/one worker is enforced at startup and `docker-compose.yml` has no
+  Redis service.
 - **HTTPS is required outside local use**; a reverse proxy must terminate TLS and
   disable buffering for MCP streams.
 
@@ -385,7 +441,8 @@ Selecting a row opens the detail dialog (also addressable directly as
 - the MCP **endpoint URL** (`{BASE_URL}/mcp/{slug}/`) and the OAuth **callback
   URL**, each with a copy button;
 - every tool with its pretty-printed JSON `input_schema`;
-- credential **key names only** — never values;
+- accounts with label, note, status and credential **key names only** (add,
+  edit, connect, disconnect, delete in the dialog; values are never shown);
 - packaging/lint warnings; and
 - the newest 50 redacted log entries, with a refresh button.
 
@@ -418,9 +475,11 @@ and plugin logs and diagnostics are redacted server-side.
 
 The **Settings** area backs up and restores the whole install.
 
-> **The backup ZIP is a secret.** It contains every plugin's stored credentials
-> and the reserved `core.*` secrets in **plaintext**, so treat the file like a
-> password: store it encrypted and never commit or share it.
+> **The backup ZIP is sensitive.** New format v2 backups keep credential values
+> encrypted (needing the same `CREDENTIALS_MASTER_KEY` to restore) and include
+> an encrypted check value, accounts, labels/notes and plugin data. Legacy v1
+> backups are plaintext. Treat every backup like a password: store it encrypted
+> and never commit or share it.
 
 **Download.** Tick the plugins to include (with none ticked, everything is
 exported) and click **Download backup**. The browser navigates to `/api/backup`
@@ -428,15 +487,18 @@ exported) and click **Download backup**. The browser navigates to `/api/backup`
 attachment ZIP named `custom-mcp-backup-<utc>.zip`. Each ZIP contains:
 
 ```text
-backup.json                       # format_version, created_at, core_version, plugins
-plugins/{slug}/plugin.zip         # byte-identical to the installed package
-plugins/{slug}/data.json          # the plugin's stored data values
-plugins/{slug}/secrets.json       # stored secrets, including reserved core.* keys
-plugins/{slug}/meta.json          # {"auth_mode": ..., "version": ...}
+backup.json                               # format_version 2, encrypted: true, encrypted check_value, plugins/accounts
+plugins/{slug}/plugin.zip                 # byte-identical to the installed package
+plugins/{slug}/meta.json                  # {"auth_mode": ..., "version": ...}
+plugins/{slug}/accounts/{account}/data.json     # account data values
+plugins/{slug}/accounts/{account}/secrets.json  # encrypted credential ciphertexts (base64)
 ```
 
-Keys with a TTL (transient values) are **excluded** from `data.json` and
-`secrets.json`, so a backup never resurrects expired state.
+Keys with a TTL (transient values) are **excluded**, so a backup never
+resurrects expired state. Restore accepts both v2 archives (validating the
+encrypted check value and every secret with the same master key **before**
+writing anything) and legacy v1 plaintext archives (credentials restored into
+`default`).
 
 **Restore.** Choose the backup `.zip`, pick a mode, optionally type a
 comma-separated slug filter, and click **Restore**. The browser POSTs multipart
@@ -444,8 +506,8 @@ comma-separated slug filter, and click **Restore**. The browser POSTs multipart
 
 - **skip** (the default) leaves an already-installed plugin untouched;
 - **replace** replaces an existing plugin with a clean, exact restore of the
-  backup's code, data and secrets (the plugin is restored as `not_connected` and
-  then reconnects according to its stored auth mode).
+  backup's code, accounts, data and secrets, then reconnects each account
+  according to its stored auth mode.
 
 The results area lists every plugin's outcome (**restored** / **skipped** /
 **failed**), its resulting connection status and any detail, plus a

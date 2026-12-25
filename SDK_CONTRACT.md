@@ -1,7 +1,7 @@
 # Exact plugin SDK contract
 
-This records the signatures from the authoritative specification (§7), not a
-new interface proposal. Runtime, examples, tests and documentation must use them.
+This records the authoritative plugin SDK surface. Runtime, examples, tests and
+documentation use it. Existing plugins continue to work unchanged.
 
 ## Mutable vs frozen dataclasses
 
@@ -22,6 +22,8 @@ def list_keys(self, prefix: str = "") -> list[str]: ...
 
 The keyword is `ttl`, not `ttl_seconds`; reads support a caller-supplied default,
 deletes report whether a key existed, and listing supports prefix filtering.
+`ctx.storage` and `ctx.secrets` always resolve the plugin and the account active
+for the current call.
 
 ## Plugin base
 
@@ -53,9 +55,25 @@ def shutdown(self) -> None: ...
 ```
 
 Credential hooks **do receive their arguments** after the core stores the same
-credentials in reserved scoped keys. Reading stored credentials is convenient,
-not a reason to remove hook parameters. OAuth state and code are explicit
-arguments. `refresh()` returns `Status`, not `ConnectResult`.
+credentials in the active account's reserved scoped keys. Reading stored
+credentials is convenient, not a reason to remove hook parameters. OAuth state
+and code are explicit arguments. `refresh()` returns `Status`, not `ConnectResult`.
+
+## Multi-account rule (important)
+
+One plugin instance serves every account of that plugin. The core runs each
+tool call and lifecycle hook (`connect`, `ping`, `refresh`, `on_disconnect`,
+`on_api_key_set`, `on_oauth_credentials_set`, `get_oauth_sign_in_url`,
+`on_oauth_result`) inside a per-call account context. `ctx.storage` and
+`ctx.secrets` resolve to the active account, and `ctx.account_id` returns its
+id (for example `default`).
+
+**Never cache tokens, clients, results — or any account-specific state — on
+`self` (or in a module global).** Two concurrent calls on different accounts
+share the same instance and must not be able to observe each other's secrets or
+state. Either read from `ctx.secrets`/`ctx.storage` on each call, or store a
+mapping keyed by `ctx.account_id` (with appropriate locking). Example plugins
+follow this rule.
 
 ## Result constructors
 

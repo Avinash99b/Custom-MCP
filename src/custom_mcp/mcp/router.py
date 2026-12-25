@@ -178,6 +178,8 @@ class MCPRouter:
         multiplex_enabled: Callable[[str], Awaitable[bool]] | None = None,
         results: ResultStore | None = None,
         script_limits: ScriptLimits | None = None,
+        ensure_loaded: Callable[[str], Awaitable[PluginRuntime | None]] | None = None,
+        memory_guard: Callable[[], Awaitable[bool]] | None = None,
     ) -> None:
         if drain_timeout <= 0:
             raise ValueError("drain_timeout must be positive")
@@ -194,6 +196,8 @@ class MCPRouter:
         self._multiplex_enabled = multiplex_enabled
         self._results = results
         self._script_limits = script_limits
+        self._ensure_loaded = ensure_loaded
+        self._memory_guard = memory_guard
         self._apps: dict[str, _Mounted] = {}
         self._lock = asyncio.Lock()
         # The root multiplexer is built lazily on first request (its FastMCP
@@ -364,6 +368,8 @@ class MCPRouter:
                 enabled=self._multiplex_enabled,
                 results=self._results,
                 limits=self._script_limits,
+                ensure_loaded=self._ensure_loaded,
+                memory_guard=self._memory_guard,
             )
             multiplexer = _Multiplexer(app=app)
             multiplexer.task = asyncio.create_task(
@@ -427,19 +433,12 @@ class MCPRouter:
                 extra={"extra_fields": {"slug": _safe_slug(slug)}},
             )
             return False
-        if runtime.instance is None:
-            # A failed/disabled plugin has no live instance to serve.
-            logger.warning(
-                "mcp_mount_without_instance",
-                extra={"extra_fields": {"slug": slug}},
-            )
-            return False
-
         app = build_plugin_app(
             runtime,
             self._host,
             secrets=self._secrets_for(slug),
             redact=self._redact,
+            ensure_loaded=self._ensure_loaded,
         )
         mounted = _Mounted(
             slug=slug,

@@ -3,11 +3,11 @@
 from __future__ import annotations
 
 from custom_mcp.auth.sessions import SESSION_KEY_PREFIX, SessionService
-from custom_mcp.storage.redis_client import AsyncRedis
+from custom_mcp.storage.state import AsyncStateStore
 
 
 async def test_create_and_get_round_trip(
-    sessions: SessionService, redis_async: AsyncRedis
+    sessions: SessionService, state_async: AsyncStateStore
 ) -> None:
     session_id = await sessions.create()
     assert session_id
@@ -16,7 +16,7 @@ async def test_create_and_get_round_trip(
     assert session is not None
     assert session.id == session_id
 
-    ttl = await redis_async.ttl(f"{SESSION_KEY_PREFIX}{session_id}")
+    ttl = await state_async.ttl(f"{SESSION_KEY_PREFIX}{session_id}")
     assert 0 < ttl <= sessions.ttl_seconds
 
 

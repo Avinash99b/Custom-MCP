@@ -9,19 +9,19 @@ import pytest
 
 from custom_mcp.plugins.logs import DEFAULT_RECENT_LIMIT, LOG_CAP, LogError, PluginLogs
 from custom_mcp.storage.manager import StorageManager
-from custom_mcp.storage.redis_client import AsyncRedis, SyncRedis
+from custom_mcp.storage.state import AsyncStateStore, StateStore
 
 SECRET = "supersecretvalue"
 
 
 @pytest.fixture
-def logs(redis_sync: SyncRedis, redis_async: AsyncRedis) -> PluginLogs:
-    return PluginLogs(redis_sync, redis_async)
+def logs(state_sync: StateStore, state_async: AsyncStateStore) -> PluginLogs:
+    return PluginLogs(state_sync, state_async)
 
 
 @pytest.fixture
-def manager(redis_sync: SyncRedis, redis_async: AsyncRedis) -> StorageManager:
-    return StorageManager(redis_sync, redis_async)
+def manager(state_sync: StateStore, state_async: AsyncStateStore) -> StorageManager:
+    return StorageManager(state_sync, state_async)
 
 
 def seed_secret(manager: StorageManager, slug: str, key: str, value: str) -> None:
@@ -78,10 +78,10 @@ def test_invalid_slug_rejected(logs: PluginLogs) -> None:
 # --- cap and limit ----------------------------------------------------------
 
 
-async def test_log_cap(logs: PluginLogs, redis_sync: SyncRedis) -> None:
+async def test_log_cap(logs: PluginLogs, state_sync: StateStore) -> None:
     for index in range(LOG_CAP + 20):
         logs.write_sync("demo", "info", f"m{index}")
-    raw = redis_sync.lrange("core:logs:demo", 0, -1)
+    raw = state_sync.lrange("core:logs:demo", 0, -1)
     assert len(raw) == LOG_CAP
     entries = await logs.recent("demo", 1)
     assert entries[0]["message"] == f"m{LOG_CAP + 19}"
@@ -93,8 +93,8 @@ async def test_recent_default_limit(logs: PluginLogs) -> None:
     assert len(await logs.recent("demo")) == DEFAULT_RECENT_LIMIT
 
 
-async def test_recent_skips_malformed(logs: PluginLogs, redis_sync: SyncRedis) -> None:
-    redis_sync.lpush("core:logs:demo", "not json")
+async def test_recent_skips_malformed(logs: PluginLogs, state_sync: StateStore) -> None:
+    state_sync.lpush("core:logs:demo", "not json")
     assert await logs.recent("demo") == []
 
 
@@ -116,12 +116,12 @@ async def test_recent_invalid_limit_rejected(logs: PluginLogs, limit: object) ->
         await logs.recent("demo", limit)  # type: ignore[arg-type]
 
 
-async def test_slug_isolation(logs: PluginLogs, redis_sync: SyncRedis) -> None:
+async def test_slug_isolation(logs: PluginLogs, state_sync: StateStore) -> None:
     logs.write_sync("foo", "info", "foo-log")
     logs.write_sync("foobar", "info", "foobar-log")
     assert [entry["message"] for entry in await logs.recent("foo")] == ["foo-log"]
     assert [entry["message"] for entry in await logs.recent("foobar")] == ["foobar-log"]
-    assert redis_sync.lrange("core:logs:foo", 0, -1) != redis_sync.lrange(
+    assert state_sync.lrange("core:logs:foo", 0, -1) != state_sync.lrange(
         "core:logs:foobar", 0, -1
     )
 
@@ -130,11 +130,11 @@ async def test_slug_isolation(logs: PluginLogs, redis_sync: SyncRedis) -> None:
 
 
 async def test_redaction_before_redis(
-    logs: PluginLogs, manager: StorageManager, redis_sync: SyncRedis
+    logs: PluginLogs, manager: StorageManager, state_sync: StateStore
 ) -> None:
     seed_secret(manager, "demo", "core.api_key", SECRET)
     logs.write_sync("demo", "info", f"token={SECRET}")
-    raw = redis_sync.lrange("core:logs:demo", 0, -1)[0]
+    raw = state_sync.lrange("core:logs:demo", 0, -1)[0]
     assert SECRET not in raw
     entry = json.loads(raw)
     assert entry["message"] == "token=***"
@@ -176,22 +176,22 @@ async def test_short_secrets_not_redacted(logs: PluginLogs, manager: StorageMana
 
 
 async def test_numeric_key_and_value_redacted_sync(
-    logs: PluginLogs, manager: StorageManager, redis_sync: SyncRedis
+    logs: PluginLogs, manager: StorageManager, state_sync: StateStore
 ) -> None:
     seed_secret(manager, "demo", "core.api_key", "123456")
     logs.write_sync("demo", "info", "safe", metadata={123456: "safe", "token": 123456})
-    raw = redis_sync.lrange("core:logs:demo", 0, -1)[0]
+    raw = state_sync.lrange("core:logs:demo", 0, -1)[0]
     assert "123456" not in raw
     entries = await logs.recent("demo")
     assert entries[0]["metadata"] == {"***": "safe", "token": "***"}
 
 
 async def test_numeric_key_and_value_redacted_async(
-    logs: PluginLogs, manager: StorageManager, redis_sync: SyncRedis
+    logs: PluginLogs, manager: StorageManager, state_sync: StateStore
 ) -> None:
     seed_secret(manager, "demo", "core.api_key", "123456")
     await logs.write("demo", "info", "safe", metadata={123456: "safe", "token": 123456})
-    raw = redis_sync.lrange("core:logs:demo", 0, -1)[0]
+    raw = state_sync.lrange("core:logs:demo", 0, -1)[0]
     assert "123456" not in raw
     entries = await logs.recent("demo")
     assert entries[0]["metadata"] == {"***": "safe", "token": "***"}

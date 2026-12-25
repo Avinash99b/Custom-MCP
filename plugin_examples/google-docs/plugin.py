@@ -424,7 +424,7 @@ class GoogleDocsPlugin(MCPPlugin):
 
     def __init__(self, ctx: PluginContext) -> None:
         super().__init__(ctx)
-        self._last_status: Status = Status.OAUTH_REQUIRED
+        self._statuses: dict[str, Status] = {}
 
     # --- required methods ---------------------------------------------------
 
@@ -496,7 +496,7 @@ class GoogleDocsPlugin(MCPPlugin):
 
     def connect(self) -> ConnectResult:
         if self._has_valid_token():
-            self._last_status = Status.CONNECTED
+            self._statuses[self.ctx.account_id] = Status.CONNECTED
             return ConnectResult(
                 status=Status.CONNECTED,
                 message="Connected with the stored Google token.",
@@ -512,32 +512,32 @@ class GoogleDocsPlugin(MCPPlugin):
                 # Transient token-endpoint failure: report auth_expired so the
                 # health scheduler keeps retrying the refresh instead of hiding
                 # the plugin behind a non-probed oauth_required state.
-                self._last_status = Status.AUTH_EXPIRED
+                self._statuses[self.ctx.account_id] = Status.AUTH_EXPIRED
                 return ConnectResult(
                     status=Status.AUTH_EXPIRED,
                     message="The Google token endpoint is unavailable.",
                 )
             if reason == "client_error":
                 # Re-signing in cannot fix a bad OAuth client configuration.
-                self._last_status = Status.ERROR
+                self._statuses[self.ctx.account_id] = Status.ERROR
                 return ConnectResult(
                     status=Status.ERROR,
                     message="Google rejected the OAuth client configuration.",
                 )
             # ``invalid_grant``: stale tokens were cleared; sign in again.
-        self._last_status = Status.OAUTH_REQUIRED
+        self._statuses[self.ctx.account_id] = Status.OAUTH_REQUIRED
         return ConnectResult(
             status=Status.OAUTH_REQUIRED, message="Google OAuth sign-in required."
         )
 
     def ping(self) -> Status:
         if self._has_valid_token():
-            self._last_status = Status.CONNECTED
+            self._statuses[self.ctx.account_id] = Status.CONNECTED
             return Status.CONNECTED
         if self._refresh_token() is not None:
-            self._last_status = Status.AUTH_EXPIRED
+            self._statuses[self.ctx.account_id] = Status.AUTH_EXPIRED
             return Status.AUTH_EXPIRED
-        self._last_status = Status.NOT_CONNECTED
+        self._statuses[self.ctx.account_id] = Status.NOT_CONNECTED
         return Status.NOT_CONNECTED
 
     def invoke_tool(self, name: str, args: dict[str, Any]) -> ToolResult:
@@ -653,7 +653,7 @@ class GoogleDocsPlugin(MCPPlugin):
             )
 
         self._apply_token_payload(body, rotated=False)
-        self._last_status = Status.CONNECTED
+        self._statuses[self.ctx.account_id] = Status.CONNECTED
         return ConnectResult(
             status=Status.CONNECTED, message="Connected with the Google OAuth token."
         )
@@ -673,7 +673,7 @@ class GoogleDocsPlugin(MCPPlugin):
         """Attempt a refresh, returning ``(status, reason)`` for connect()."""
         refresh_token = self._refresh_token()
         if refresh_token is None:
-            self._last_status = Status.AUTH_EXPIRED
+            self._statuses[self.ctx.account_id] = Status.AUTH_EXPIRED
             return Status.AUTH_EXPIRED, "invalid_grant"
 
         payload = {
@@ -695,7 +695,7 @@ class GoogleDocsPlugin(MCPPlugin):
             )
             status_code = int(response.status_code)
         except requests.RequestException:
-            self._last_status = Status.ERROR
+            self._statuses[self.ctx.account_id] = Status.ERROR
             return Status.ERROR, "transient"
 
         body = _decode_payload(response)
@@ -704,20 +704,20 @@ class GoogleDocsPlugin(MCPPlugin):
             if status_code in (400, 401, 403):
                 if error_code in _REVOKED_REFRESH_ERRORS:
                     self._clear_tokens()
-                    self._last_status = Status.AUTH_EXPIRED
+                    self._statuses[self.ctx.account_id] = Status.AUTH_EXPIRED
                     return Status.AUTH_EXPIRED, "invalid_grant"
-                self._last_status = Status.ERROR
+                self._statuses[self.ctx.account_id] = Status.ERROR
                 return Status.ERROR, "client_error"
             # 429 / 5xx: transient.
-            self._last_status = Status.ERROR
+            self._statuses[self.ctx.account_id] = Status.ERROR
             return Status.ERROR, "transient"
 
         if body is None or not _valid_token(body.get("access_token")):
-            self._last_status = Status.ERROR
+            self._statuses[self.ctx.account_id] = Status.ERROR
             return Status.ERROR, "transient"
 
         self._apply_token_payload(body, rotated=True)
-        self._last_status = Status.CONNECTED
+        self._statuses[self.ctx.account_id] = Status.CONNECTED
         return Status.CONNECTED, "connected"
 
     def _clear_tokens(self) -> None:
@@ -727,7 +727,7 @@ class GoogleDocsPlugin(MCPPlugin):
     def on_disconnect(self) -> None:
         """Drop derived token material so a reconnect needs a fresh sign-in."""
         self._clear_tokens()
-        self._last_status = Status.NOT_CONNECTED
+        self._statuses[self.ctx.account_id] = Status.NOT_CONNECTED
 
     # --- stored credential helpers -----------------------------------------
 

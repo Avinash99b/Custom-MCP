@@ -28,7 +28,7 @@ from starlette.applications import Starlette
 
 from custom_mcp.config import Settings
 from custom_mcp.main import create_app
-from custom_mcp.storage.redis_client import AsyncRedis, SyncRedis
+from custom_mcp.storage.state import AsyncStateStore, StateStore
 from mcp import ClientSession
 from tests.helpers import TEST_BASE_URL, TEST_SECRET, build_env, build_plugin_zip
 
@@ -198,8 +198,8 @@ async def _connect(client: httpx.AsyncClient, slug: str, key: str) -> httpx.Resp
     )
 
 
-async def _secret_keys(redis_async: AsyncRedis, slug: str) -> list[str]:
-    return [key async for key in redis_async.scan_iter(match=f"plugin:{slug}:secret:*")]
+async def _secret_keys(state_async: AsyncStateStore, slug: str) -> list[str]:
+    return [key async for key in state_async.scan_iter(match=f"plugin:{slug}:secret:*")]
 
 
 def _text(result: Any) -> str:
@@ -214,15 +214,15 @@ def _text(result: Any) -> str:
 
 
 async def test_reconnect_after_disconnect_contains_leaked_worker(
-    tmp_path: Any, redis_async: AsyncRedis, redis_sync: SyncRedis
+    tmp_path: Any, state_async: AsyncStateStore, state_sync: StateStore
 ) -> None:
     slug = "reconnectcontain"
     app = create_app(
         settings=Settings.from_env(
             build_env(DATA_DIR=str(tmp_path / "data"), PLUGIN_CALL_TIMEOUT_SECONDS="1")
         ),
-        redis_async=redis_async,
-        redis_sync=redis_sync,
+        state_async=state_async,
+        state_sync=state_sync,
     )
     async with _running(app) as client:
         await _import(client, slug, _HOOK_PLUGIN, auth_modes=("api_key",))
@@ -237,7 +237,7 @@ async def test_reconnect_after_disconnect_contains_leaked_worker(
         assert (
             await client.post(f"/api/plugins/{slug}/disconnect", headers=AUTH)
         ).status_code == 200
-        assert await _secret_keys(redis_async, slug) == []
+        assert await _secret_keys(state_async, slug) == []
 
         # 3. reconnect with key B: the sealed generation is rebuilt, not unsealed.
         response = await _connect(client, slug, "key-B-new")
@@ -248,10 +248,10 @@ async def test_reconnect_after_disconnect_contains_leaked_worker(
         new_module = _module(slug)
         assert new_module is not old_module
 
-        assert await redis_async.get(
+        assert await state_async.get(
             f"plugin:{slug}:secret:core.api_key"
         ) == json.dumps("key-B-new")
-        assert await redis_async.get(f"plugin:{slug}:secret:derived") == json.dumps(
+        assert await state_async.get(f"plugin:{slug}:secret:derived") == json.dumps(
             "key-B-new"
         )
 
@@ -260,10 +260,10 @@ async def test_reconnect_after_disconnect_contains_leaked_worker(
         await asyncio.to_thread(old_module.HOOK_DONE.wait, 5)
         await asyncio.sleep(0.1)
 
-        assert await redis_async.get(
+        assert await state_async.get(
             f"plugin:{slug}:secret:core.api_key"
         ) == json.dumps("key-B-new")
-        assert await redis_async.get(f"plugin:{slug}:secret:derived") == json.dumps(
+        assert await state_async.get(f"plugin:{slug}:secret:derived") == json.dumps(
             "key-B-new"
         )
         persisted = json.dumps(await app.state.plugin_manager.logs(slug))
@@ -275,15 +275,15 @@ async def test_reconnect_after_disconnect_contains_leaked_worker(
 
 
 async def test_reloaded_generation_late_worker_is_contained(
-    tmp_path: Any, redis_async: AsyncRedis, redis_sync: SyncRedis
+    tmp_path: Any, state_async: AsyncStateStore, state_sync: StateStore
 ) -> None:
     slug = "reloadcontain"
     app = create_app(
         settings=Settings.from_env(
             build_env(DATA_DIR=str(tmp_path / "data"), PLUGIN_CALL_TIMEOUT_SECONDS="1")
         ),
-        redis_async=redis_async,
-        redis_sync=redis_sync,
+        state_async=state_async,
+        state_sync=state_sync,
     )
     async with _running(app) as client:
         await _import(client, slug, _HOOK_PLUGIN, auth_modes=("api_key",))
@@ -305,13 +305,13 @@ async def test_reloaded_generation_late_worker_is_contained(
         assert (
             await client.post(f"/api/plugins/{slug}/disconnect", headers=AUTH)
         ).status_code == 200
-        assert await _secret_keys(redis_async, slug) == []
+        assert await _secret_keys(state_async, slug) == []
 
         module.HOOK_RELEASE.set()
         await asyncio.to_thread(module.HOOK_DONE.wait, 5)
         await asyncio.sleep(0.1)
 
-        assert await _secret_keys(redis_async, slug) == []
+        assert await _secret_keys(state_async, slug) == []
         persisted = json.dumps(await app.state.plugin_manager.logs(slug))
         assert "reload-key" not in persisted
 
@@ -320,13 +320,13 @@ async def test_reloaded_generation_late_worker_is_contained(
 
 
 async def test_shutdown_checkpoint_survives_reload(
-    tmp_path: Any, redis_async: AsyncRedis, redis_sync: SyncRedis
+    tmp_path: Any, state_async: AsyncStateStore, state_sync: StateStore
 ) -> None:
     slug = "checkpoint"
     app = create_app(
         settings=Settings.from_env(build_env(DATA_DIR=str(tmp_path / "data"))),
-        redis_async=redis_async,
-        redis_sync=redis_sync,
+        state_async=state_async,
+        state_sync=state_sync,
     )
     async with _running(app) as client:
         await _import(client, slug, _CHECKPOINT_PLUGIN, auth_modes=("none",))
@@ -345,7 +345,7 @@ async def test_shutdown_checkpoint_survives_reload(
         assert runtime is not None and runtime.instance is not None
         # The fresh instance read the checkpoint written by ``shutdown``.
         assert runtime.instance.counter == 1
-        assert await redis_async.get(f"plugin:{slug}:data:checkpoint") == "1"
+        assert await state_async.get(f"plugin:{slug}:data:checkpoint") == "1"
 
         # And the next bump continues from the restored checkpoint.
         async with _wire_session(app, slug) as session:
@@ -360,15 +360,15 @@ __all__: list[str] = []
 
 
 async def test_replaced_generation_late_worker_is_contained(
-    tmp_path: Any, redis_async: AsyncRedis, redis_sync: SyncRedis
+    tmp_path: Any, state_async: AsyncStateStore, state_sync: StateStore
 ) -> None:
     slug = "replacecontain"
     app = create_app(
         settings=Settings.from_env(
             build_env(DATA_DIR=str(tmp_path / "data"), PLUGIN_CALL_TIMEOUT_SECONDS="1")
         ),
-        redis_async=redis_async,
-        redis_sync=redis_sync,
+        state_async=state_async,
+        state_sync=state_sync,
     )
     async with _running(app) as client:
         await _import(client, slug, _HOOK_PLUGIN, auth_modes=("api_key",))
@@ -403,13 +403,13 @@ async def test_replaced_generation_late_worker_is_contained(
         assert (
             await client.post(f"/api/plugins/{slug}/disconnect", headers=AUTH)
         ).status_code == 200
-        assert await _secret_keys(redis_async, slug) == []
+        assert await _secret_keys(state_async, slug) == []
 
         module.HOOK_RELEASE.set()
         await asyncio.to_thread(module.HOOK_DONE.wait, 5)
         await asyncio.sleep(0.1)
 
-        assert await _secret_keys(redis_async, slug) == []
+        assert await _secret_keys(state_async, slug) == []
         persisted = json.dumps(await app.state.plugin_manager.logs(slug))
         assert "replace-key" not in persisted
 
@@ -468,15 +468,15 @@ class Plugin(MCPPlugin):
 
 
 async def test_shutdown_cannot_repersist_wiped_secret(
-    tmp_path: Any, redis_async: AsyncRedis, redis_sync: SyncRedis
+    tmp_path: Any, state_async: AsyncStateStore, state_sync: StateStore
 ) -> None:
     slug = "shutdownsecret"
     app = create_app(
         settings=Settings.from_env(
             build_env(DATA_DIR=str(tmp_path / "data"), PLUGIN_CALL_TIMEOUT_SECONDS="1")
         ),
-        redis_async=redis_async,
-        redis_sync=redis_sync,
+        state_async=state_async,
+        state_sync=state_sync,
     )
     async with _running(app) as client:
         await _import(client, slug, _SHUTDOWN_SECRET_PLUGIN, auth_modes=("api_key",))
@@ -488,7 +488,7 @@ async def test_shutdown_cannot_repersist_wiped_secret(
         assert (
             await client.post(f"/api/plugins/{slug}/disconnect", headers=AUTH)
         ).status_code == 200
-        assert await _secret_keys(redis_async, slug) == []
+        assert await _secret_keys(state_async, slug) == []
 
         # Reconnect rebuilds the generation; the retired instance's shutdown hook
         # runs and tries to write a secret, which must be blocked.
@@ -496,8 +496,8 @@ async def test_shutdown_cannot_repersist_wiped_secret(
         assert response.status_code == 200, response.text
         await asyncio.sleep(0.1)
 
-        assert await redis_async.get(f"plugin:{slug}:secret:shutdown_secret") is None
-        assert set(await _secret_keys(redis_async, slug)) <= {
+        assert await state_async.get(f"plugin:{slug}:secret:shutdown_secret") is None
+        assert set(await _secret_keys(state_async, slug)) <= {
             f"plugin:{slug}:secret:core.api_key",
             f"plugin:{slug}:secret:derived",
         }
@@ -505,7 +505,7 @@ async def test_shutdown_cannot_repersist_wiped_secret(
         old_module.HOOK_RELEASE.set()
         await asyncio.to_thread(old_module.HOOK_DONE.wait, 5)
         await asyncio.sleep(0.1)
-        assert await redis_async.get(f"plugin:{slug}:secret:shutdown_secret") is None
+        assert await state_async.get(f"plugin:{slug}:secret:shutdown_secret") is None
 
 
 # --- Rejected connect must not disturb a loaded, disconnected endpoint -----
@@ -519,14 +519,14 @@ async def test_shutdown_cannot_repersist_wiped_secret(
 async def test_rejected_connect_keeps_disconnected_endpoint_mounted(
     credentials: dict[str, Any],
     tmp_path: Any,
-    redis_async: AsyncRedis,
-    redis_sync: SyncRedis,
+    state_async: AsyncStateStore,
+    state_sync: StateStore,
 ) -> None:
     slug = "rejectconnect"
     app = create_app(
         settings=Settings.from_env(build_env(DATA_DIR=str(tmp_path / "data"))),
-        redis_async=redis_async,
-        redis_sync=redis_sync,
+        state_async=state_async,
+        state_sync=state_sync,
     )
     async with _running(app) as client:
         await _import(client, slug, _HOOK_PLUGIN, auth_modes=("api_key",))
@@ -623,15 +623,15 @@ class Plugin(MCPPlugin):
 
 
 async def test_timed_out_shutdown_worker_cannot_recreate_removed_state(
-    tmp_path: Any, redis_async: AsyncRedis, redis_sync: SyncRedis
+    tmp_path: Any, state_async: AsyncStateStore, state_sync: StateStore
 ) -> None:
     slug = "shutdownabandon"
     app = create_app(
         settings=Settings.from_env(
             build_env(DATA_DIR=str(tmp_path / "data"), PLUGIN_CALL_TIMEOUT_SECONDS="1")
         ),
-        redis_async=redis_async,
-        redis_sync=redis_sync,
+        state_async=state_async,
+        state_sync=state_sync,
     )
     async with _running(app) as client:
         await _import(client, slug, _BLOCKING_SHUTDOWN_PLUGIN, auth_modes=("none",))
@@ -650,21 +650,21 @@ async def test_timed_out_shutdown_worker_cannot_recreate_removed_state(
         await asyncio.to_thread(module.SHUTDOWN_DONE.wait, 5)
         await asyncio.sleep(0.1)
 
-        assert await redis_async.get(f"plugin:{slug}:data:checkpoint") is None
-        data_keys = [k async for k in redis_async.scan_iter(match=f"plugin:{slug}:*")]
+        assert await state_async.get(f"plugin:{slug}:data:checkpoint") is None
+        data_keys = [k async for k in state_async.scan_iter(match=f"plugin:{slug}:*")]
         assert data_keys == []
 
 
 async def test_timed_out_shutdown_worker_cannot_overwrite_replacement(
-    tmp_path: Any, redis_async: AsyncRedis, redis_sync: SyncRedis
+    tmp_path: Any, state_async: AsyncStateStore, state_sync: StateStore
 ) -> None:
     slug = "shutdownreplace"
     app = create_app(
         settings=Settings.from_env(
             build_env(DATA_DIR=str(tmp_path / "data"), PLUGIN_CALL_TIMEOUT_SECONDS="1")
         ),
-        redis_async=redis_async,
-        redis_sync=redis_sync,
+        state_async=state_async,
+        state_sync=state_sync,
     )
     async with _running(app) as client:
         await _import(client, slug, _BLOCKING_SHUTDOWN_PLUGIN, auth_modes=("none",))
@@ -697,7 +697,7 @@ async def test_timed_out_shutdown_worker_cannot_overwrite_replacement(
         await asyncio.sleep(0.1)
 
         # The abandoned old shutdown write must not appear on the new generation.
-        assert await redis_async.get(f"plugin:{slug}:data:checkpoint") is None
+        assert await state_async.get(f"plugin:{slug}:data:checkpoint") is None
 
 
 # --- A retired generation's shutdown log must not leak a cached credential ---
@@ -744,13 +744,13 @@ class Plugin(MCPPlugin):
 
 
 async def test_sealed_shutdown_log_cannot_leak_cached_credential(
-    tmp_path: Any, redis_async: AsyncRedis, redis_sync: SyncRedis, json_logs: Any
+    tmp_path: Any, state_async: AsyncStateStore, state_sync: StateStore, json_logs: Any
 ) -> None:
     slug = "shutdownlog"
     app = create_app(
         settings=Settings.from_env(build_env(DATA_DIR=str(tmp_path / "data"))),
-        redis_async=redis_async,
-        redis_sync=redis_sync,
+        state_async=state_async,
+        state_sync=state_sync,
     )
     async with _running(app) as client:
         await _import(
@@ -780,7 +780,7 @@ async def test_sealed_shutdown_log_cannot_leak_cached_credential(
 
         # The shutdown's legitimate *data* checkpoint still persisted.
         assert (
-            await redis_async.get(f"plugin:{slug}:data:shutdown_checkpoint") == "1"
+            await state_async.get(f"plugin:{slug}:data:shutdown_checkpoint") == "1"
         )
 
 
@@ -830,14 +830,14 @@ class Plugin(MCPPlugin):
 
 @pytest.mark.parametrize("change", ["fresh", "reload", "replace"])
 async def test_disconnect_redacts_cached_credential_in_descriptions(
-    change: str, tmp_path: Any, redis_async: AsyncRedis, redis_sync: SyncRedis
+    change: str, tmp_path: Any, state_async: AsyncStateStore, state_sync: StateStore
 ) -> None:
     slug = f"cacheddesc{change}"
     key = f"phase4-cached-description-{change}-987654"
     app = create_app(
         settings=Settings.from_env(build_env(DATA_DIR=str(tmp_path / "data"))),
-        redis_async=redis_async,
-        redis_sync=redis_sync,
+        state_async=state_async,
+        state_sync=state_sync,
     )
     async with _running(app) as client:
         await _import(client, slug, _CACHED_DESCRIPTION_PLUGIN, auth_modes=("api_key",))
@@ -868,7 +868,7 @@ async def test_disconnect_redacts_cached_credential_in_descriptions(
 
         disconnect = await client.post(f"/api/plugins/{slug}/disconnect", headers=AUTH)
         assert disconnect.status_code == 200
-        assert await _secret_keys(redis_async, slug) == []
+        assert await _secret_keys(state_async, slug) == []
         assert key not in disconnect.text
 
         body = disconnect.json()
@@ -895,14 +895,14 @@ async def test_disconnect_redacts_cached_credential_in_descriptions(
 
 
 async def test_repeated_disconnect_keeps_cached_description_redacted(
-    tmp_path: Any, redis_async: AsyncRedis, redis_sync: SyncRedis
+    tmp_path: Any, state_async: AsyncStateStore, state_sync: StateStore
 ) -> None:
     slug = "repeateddisconnect"
     key = "phase4-repeat-disconnect-key-987654"
     app = create_app(
         settings=Settings.from_env(build_env(DATA_DIR=str(tmp_path / "data"))),
-        redis_async=redis_async,
-        redis_sync=redis_sync,
+        state_async=state_async,
+        state_sync=state_sync,
     )
     async with _running(app) as client:
         await _import(client, slug, _CACHED_DESCRIPTION_PLUGIN, auth_modes=("api_key",))

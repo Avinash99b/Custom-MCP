@@ -9,6 +9,7 @@ owned by the Phase 2 storage/logs unit.
 
 from __future__ import annotations
 
+import asyncio
 import json
 import logging
 import threading
@@ -18,7 +19,12 @@ from typing import Any
 
 from custom_mcp.logging import get_logger
 from custom_mcp.storage.manager import validate_slug
-from custom_mcp.storage.redis_client import AsyncRedis, SyncRedis
+from custom_mcp.storage.state import (
+    DATA_NAMESPACE,
+    SECRET_NAMESPACE,
+    AsyncStateStore,
+    StateStore,
+)
 
 LOG_CAP = 200
 DEFAULT_RECENT_LIMIT = 50
@@ -128,9 +134,9 @@ def _utcnow() -> str:
 class PluginLogs:
     """Capture, redact and bound per-plugin logs."""
 
-    def __init__(self, redis_sync: SyncRedis, redis_async: AsyncRedis) -> None:
-        self._redis_sync = redis_sync
-        self._redis_async = redis_async
+    def __init__(self, state_sync: StateStore, state_async: AsyncStateStore) -> None:
+        self._state_sync = state_sync
+        self._state_async = state_async
         # Extra per-slug strings that must stay redacted even when they are no
         # longer (or never were) in the secret namespace: an OAuth authorization
         # code, a PKCE verifier kept in plugin *data*, and tokens replaced by a
@@ -232,7 +238,7 @@ class PluginLogs:
             raise LogError("limit must be an integer")
         if limit <= 0:
             return []
-        entries = await self._redis_async.lrange(key, 0, min(limit, LOG_CAP) - 1)
+        entries = await self._state_async.lrange(key, 0, min(limit, LOG_CAP) - 1)
         parsed: list[dict[str, Any]] = []
         for raw in entries:
             try:
@@ -278,26 +284,21 @@ class PluginLogs:
             raise LogError("log message must be a string")
 
     def _secrets_sync(self, slug: str) -> list[str]:
+        checked = validate_slug(slug)
         found: set[str] = set()
-        for prefix in self._secret_prefixes(slug):
-            for key in self._redis_sync.scan_iter(match=prefix + "*"):
-                if not key.startswith(prefix):
-                    continue
-                raw = self._redis_sync.get(key)
-                if raw is not None:
-                    found.update(self._leaves(raw))
+        for _account, _key, payload, _expires in self._state_sync.plugin_namespace_items(
+            checked, SECRET_NAMESPACE
+        ):
+            found.update(self._leaves(payload))
+        for _account, key, payload, _expires in self._state_sync.plugin_namespace_items(
+            checked, DATA_NAMESPACE
+        ):
+            if key.startswith(_PKCE_DATA_PREFIX):
+                found.update(self._leaves(payload))
         return _ordered_secrets(found)
 
     async def _secrets_async(self, slug: str) -> list[str]:
-        found: set[str] = set()
-        for prefix in self._secret_prefixes(slug):
-            async for key in self._redis_async.scan_iter(match=prefix + "*"):
-                if not key.startswith(prefix):
-                    continue
-                raw = await self._redis_async.get(key)
-                if raw is not None:
-                    found.update(self._leaves(raw))
-        return _ordered_secrets(found)
+        return await asyncio.to_thread(self._secrets_sync, slug)
 
     def _redaction_sync(self, slug: str) -> list[str]:
         return _ordered_secrets(
@@ -318,13 +319,13 @@ class PluginLogs:
 
     def _append_sync(self, slug: str, entry: str) -> None:
         key = self._key(slug)
-        self._redis_sync.lpush(key, entry)
-        self._redis_sync.ltrim(key, 0, LOG_CAP - 1)
+        self._state_sync.lpush(key, entry)
+        self._state_sync.ltrim(key, 0, LOG_CAP - 1)
 
     async def _append_async(self, slug: str, entry: str) -> None:
         key = self._key(slug)
-        await self._redis_async.lpush(key, entry)
-        await self._redis_async.ltrim(key, 0, LOG_CAP - 1)
+        await self._state_async.lpush(key, entry)
+        await self._state_async.ltrim(key, 0, LOG_CAP - 1)
 
     @staticmethod
     def _key(slug: str) -> str:

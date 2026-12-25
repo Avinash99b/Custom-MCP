@@ -158,54 +158,28 @@ def test_dockerfile_pins_uv_and_uses_locked_sync() -> None:
 # --------------------------------------------------------------------------- #
 # docker-compose.yml
 # --------------------------------------------------------------------------- #
-def test_compose_defines_app_and_redis_services() -> None:
+def test_compose_defines_single_app_service_without_redis() -> None:
     services = _services(_load_compose(_read(COMPOSE_FILE)))
     assert "app" in services
-    assert "redis" in services
+    assert "redis" not in services
+    assert set(services) == {"app"}
 
 
-def test_compose_redis_enables_aof_and_has_named_volume() -> None:
-    services = _services(_load_compose(_read(COMPOSE_FILE)))
-    redis = services["redis"]
-    command = redis.get("command")
-    if isinstance(command, list):
-        command = " ".join(str(part) for part in command)
-    command_text = str(command)
-    assert "appendonly" in command_text and re.search(r"appendonly\s+yes", command_text)
-    assert re.search(r"appendfsync\s+everysec", command_text)
-
-    mounts = _mounts(redis)
-    assert any(source == "redis-data" and target == "/data" for source, target in mounts), mounts
+def test_compose_has_no_redis_service_or_reference() -> None:
+    raw = _read(COMPOSE_FILE)
+    assert "REDIS_URL" not in raw
+    assert "redis:" not in raw.lower()
+    assert "6379" not in raw
 
 
-def test_compose_does_not_publish_redis_port() -> None:
-    compose = _load_compose(_read(COMPOSE_FILE))
-    services = _services(compose)
-    assert not _published_ports(services["redis"]), "Redis must not publish a host port"
-    for name, service in services.items():
-        assert isinstance(service, dict)
-        for published in _published_ports(service):
-            assert "6379" not in published, f"{name} publishes Redis port: {published}"
-    # Belt and braces: no 6379:6379 style mapping anywhere in the raw file.
-    assert not re.search(r"6379\s*:\s*6379", _read(COMPOSE_FILE))
-
-
-def test_compose_redis_healthcheck_uses_redis_cli() -> None:
-    redis = _services(_load_compose(_read(COMPOSE_FILE)))["redis"]
-    healthcheck = redis.get("healthcheck")
-    assert isinstance(healthcheck, dict), "redis needs a healthcheck"
-    test = healthcheck.get("test")
-    flattened = " ".join(str(part) for part in test) if isinstance(test, list) else str(test)
-    assert "redis-cli" in flattened and "ping" in flattened, flattened
-
-
-def test_compose_app_depends_on_healthy_redis() -> None:
+def test_compose_app_resource_limits_and_single_worker_env() -> None:
     app = _services(_load_compose(_read(COMPOSE_FILE)))["app"]
-    depends = app.get("depends_on")
-    assert isinstance(depends, dict), "app must declare depends_on"
-    redis_dep = depends.get("redis")
-    assert isinstance(redis_dep, dict), "redis dependency must use the long form"
-    assert redis_dep.get("condition") == "service_healthy"
+    assert str(app.get("mem_limit")) == "512m"
+    assert float(app.get("cpus")) == 0.2
+    environment = app.get("environment") or {}
+    assert "CREDENTIALS_MASTER_KEY" in environment
+    assert "DATA_DIR" in environment
+    assert "WEB_CONCURRENCY" not in environment
 
 
 def test_compose_app_mounts_persistent_data_volume() -> None:
@@ -216,16 +190,15 @@ def test_compose_app_mounts_persistent_data_volume() -> None:
     declared = compose.get("volumes")
     assert isinstance(declared, dict)
     assert "data" in declared
-    assert "redis-data" in declared
+    assert "redis-data" not in declared
 
 
-def test_compose_services_share_private_network_only() -> None:
+def test_compose_app_joins_private_network() -> None:
     compose = _load_compose(_read(COMPOSE_FILE))
     services = _services(compose)
     networks = compose.get("networks")
     assert isinstance(networks, dict) and networks, "a top-level network is required"
-    for name in ("app", "redis"):
-        assert services[name].get("networks"), f"{name} must join the private network"
+    assert services["app"].get("networks")
 
 
 def test_compose_references_env_file_not_literal_secret() -> None:
@@ -275,12 +248,17 @@ PLACEHOLDER_MARKERS = (
 def test_env_example_exists_and_documents_required_settings() -> None:
     values = _parse_env(_read(ENV_EXAMPLE))
     assert "MCP_SECRET" in values
+    assert "CREDENTIALS_MASTER_KEY" in values
+    assert "REDIS_URL" not in values
     assert "BASE_URL" in values
     assert values["BASE_URL"].startswith(("http://", "https://"))
 
 
 def test_env_example_secret_is_not_a_real_secret() -> None:
-    value = _parse_env(_read(ENV_EXAMPLE))["MCP_SECRET"]
+    values = _parse_env(_read(ENV_EXAMPLE))
+    master = values["CREDENTIALS_MASTER_KEY"].lower()
+    assert any(marker in master for marker in PLACEHOLDER_MARKERS)
+    value = values["MCP_SECRET"]
     assert value, "MCP_SECRET placeholder must be present"
     assert len(value) >= 16, "the placeholder should show the minimum length"
     lowered = value.lower()

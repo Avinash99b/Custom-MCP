@@ -16,7 +16,7 @@ from starlette.routing import Route
 from custom_mcp.auth.sessions import SESSION_KEY_PREFIX
 from custom_mcp.config import Settings
 from custom_mcp.main import create_app
-from custom_mcp.storage.redis_client import AsyncRedis, SyncRedis
+from custom_mcp.storage.state import AsyncStateStore, StateStore
 from tests.helpers import TEST_BASE_URL, TEST_SECRET, JsonLogCapture
 
 JSON_HEADERS = {"Accept": "application/json"}
@@ -32,58 +32,86 @@ class _SyncKV(Protocol):
     def get(self, name: str) -> str | None: ...
 
 
-class _OwnedAsyncRedis:
-    """App-owned async client double that records whether it was closed."""
-
-    def __init__(
-        self,
-        *,
-        ping_result: bool = True,
-        ping_error: Exception | None = None,
-        close_error: Exception | None = None,
-    ) -> None:
-        self.ping_result = ping_result
-        self.ping_error = ping_error
-        self.close_error = close_error
-        self.closed = False
-
-    async def ping(self) -> bool:
-        if self.ping_error is not None:
-            raise self.ping_error
-        return self.ping_result
-
-    async def smembers(self, name: str) -> set[str]:
-        return set()
-
-    async def sadd(self, name: str, *values: str) -> int:
-        return 0
-
-    async def srem(self, name: str, *values: str) -> int:
-        return 0
-
-    async def aclose(self) -> None:
-        self.closed = True
-        if self.close_error is not None:
-            raise self.close_error
-
-
-class _OwnedSyncRedis:
-    """App-owned sync client double that records whether it was closed."""
-
-    def __init__(self) -> None:
-        self.closed = False
-
-    def close(self) -> None:
-        self.closed = True
-
-
-def _patch_client_factories(
+def _owned_store_factory(
     monkeypatch: pytest.MonkeyPatch,
-    async_client: _OwnedAsyncRedis,
-    sync_client: _OwnedSyncRedis,
+    *,
+    omit: bool = False,
+) -> dict[str, bool]:
+    state = {"closed": False}
+    from custom_mcp.storage.state import create_state_store as real_create
+
+    def factory(data_dir: str, *, master_key: str, result_max_bytes: int = 0) -> StateStore:
+        store = real_create(
+            data_dir, master_key=master_key, result_max_bytes=result_max_bytes
+        )
+        original_close = store.close
+
+        def tracked_close() -> None:
+            state["closed"] = True
+            original_close()
+
+        store.close = tracked_close  # type: ignore[method-assign]
+        return store
+
+    monkeypatch.setattr("custom_mcp.main.create_state_store", factory)
+    return state
+
+
+async def test_lifespan_closes_owned_clients_on_startup_failure(
+    monkeypatch: pytest.MonkeyPatch, settings: Settings
 ) -> None:
-    monkeypatch.setattr("custom_mcp.main.create_async_redis", lambda url, **kw: async_client)
-    monkeypatch.setattr("custom_mcp.main.create_sync_redis", lambda url, **kw: sync_client)
+    closed = _owned_store_factory(monkeypatch)
+
+    async def failing_ping(self: AsyncStateStore) -> bool:
+        raise ConnectionError("down")
+
+    monkeypatch.setattr(AsyncStateStore, "ping", failing_ping)
+    app = create_app(settings=settings)
+    with pytest.raises(ConnectionError):
+        async with app.router.lifespan_context(app):
+            pass
+    assert closed["closed"] is True
+
+
+async def test_lifespan_closes_owned_clients_on_falsy_ping(
+    monkeypatch: pytest.MonkeyPatch, settings: Settings
+) -> None:
+    closed = _owned_store_factory(monkeypatch)
+
+    async def false_ping(self: AsyncStateStore) -> bool:
+        return False
+
+    monkeypatch.setattr(AsyncStateStore, "ping", false_ping)
+    app = create_app(settings=settings)
+    with pytest.raises(RuntimeError):
+        async with app.router.lifespan_context(app):
+            pass
+    assert closed["closed"] is True
+
+
+async def test_lifespan_closes_owned_clients_on_shutdown(
+    monkeypatch: pytest.MonkeyPatch, settings: Settings
+) -> None:
+    closed = _owned_store_factory(monkeypatch)
+    app = create_app(settings=settings)
+    async with app.router.lifespan_context(app):
+        assert closed["closed"] is False
+    assert closed["closed"] is True
+
+
+async def test_sync_close_runs_even_if_async_close_raises(
+    monkeypatch: pytest.MonkeyPatch, settings: Settings
+) -> None:
+    closed = _owned_store_factory(monkeypatch)
+
+    async def bad_close(self: AsyncStateStore) -> None:
+        raise RuntimeError("close boom")
+
+    monkeypatch.setattr(AsyncStateStore, "aclose", bad_close)
+    app = create_app(settings=settings)
+    async with app.router.lifespan_context(app):
+        pass
+    assert closed["closed"] is True
 
 
 async def _login(client: httpx.AsyncClient, secret: str = TEST_SECRET) -> httpx.Response:
@@ -101,12 +129,12 @@ async def test_healthz_ok(client: httpx.AsyncClient) -> None:
 
 
 async def test_healthz_reports_redis_failure(
-    settings: Settings, redis_sync: SyncRedis
+    settings: Settings, state_sync: StateStore
 ) -> None:
     app = create_app(
         settings=settings,
-        redis_async=cast("AsyncRedis", _BrokenRedis()),
-        redis_sync=redis_sync,
+        state_async=cast("AsyncStateStore", _BrokenRedis()),
+        state_sync=state_sync,
     )
     transport = httpx.ASGITransport(app=app)
     async with httpx.AsyncClient(transport=transport, base_url=TEST_BASE_URL) as http:
@@ -116,12 +144,12 @@ async def test_healthz_reports_redis_failure(
 
 
 async def test_lifespan_fails_fast_when_redis_down(
-    settings: Settings, redis_sync: SyncRedis
+    settings: Settings, state_sync: StateStore
 ) -> None:
     app = create_app(
         settings=settings,
-        redis_async=cast("AsyncRedis", _BrokenRedis()),
-        redis_sync=redis_sync,
+        state_async=cast("AsyncStateStore", _BrokenRedis()),
+        state_sync=state_sync,
     )
     with pytest.raises(ConnectionError):
         async with app.router.lifespan_context(app):
@@ -129,64 +157,11 @@ async def test_lifespan_fails_fast_when_redis_down(
 
 
 async def test_lifespan_does_not_close_injected_clients(
-    app: Starlette, redis_async: AsyncRedis
+    app: Starlette, state_async: AsyncStateStore
 ) -> None:
     async with app.router.lifespan_context(app):
         pass
-    assert await redis_async.ping() is True
-
-
-async def test_lifespan_closes_owned_clients_on_startup_failure(
-    monkeypatch: pytest.MonkeyPatch, settings: Settings
-) -> None:
-    async_client = _OwnedAsyncRedis(ping_error=ConnectionError("down"))
-    sync_client = _OwnedSyncRedis()
-    _patch_client_factories(monkeypatch, async_client, sync_client)
-    app = create_app(settings=settings)
-    with pytest.raises(ConnectionError):
-        async with app.router.lifespan_context(app):
-            pass
-    assert async_client.closed is True
-    assert sync_client.closed is True
-
-
-async def test_lifespan_closes_owned_clients_on_falsy_ping(
-    monkeypatch: pytest.MonkeyPatch, settings: Settings
-) -> None:
-    async_client = _OwnedAsyncRedis(ping_result=False)
-    sync_client = _OwnedSyncRedis()
-    _patch_client_factories(monkeypatch, async_client, sync_client)
-    app = create_app(settings=settings)
-    with pytest.raises(RuntimeError):
-        async with app.router.lifespan_context(app):
-            pass
-    assert async_client.closed is True
-    assert sync_client.closed is True
-
-
-async def test_lifespan_closes_owned_clients_on_shutdown(
-    monkeypatch: pytest.MonkeyPatch, settings: Settings
-) -> None:
-    async_client = _OwnedAsyncRedis()
-    sync_client = _OwnedSyncRedis()
-    _patch_client_factories(monkeypatch, async_client, sync_client)
-    app = create_app(settings=settings)
-    async with app.router.lifespan_context(app):
-        assert async_client.closed is False
-    assert async_client.closed is True
-    assert sync_client.closed is True
-
-
-async def test_sync_close_runs_even_if_async_close_raises(
-    monkeypatch: pytest.MonkeyPatch, settings: Settings
-) -> None:
-    async_client = _OwnedAsyncRedis(close_error=RuntimeError("close boom"))
-    sync_client = _OwnedSyncRedis()
-    _patch_client_factories(monkeypatch, async_client, sync_client)
-    app = create_app(settings=settings)
-    async with app.router.lifespan_context(app):
-        pass
-    assert sync_client.closed is True
+    assert await state_async.ping() is True
 
 
 # --- login ------------------------------------------------------------------
@@ -280,12 +255,12 @@ async def test_session_endpoint_reports_authenticated(client: httpx.AsyncClient)
 
 
 async def test_expired_session_is_rejected(
-    client: httpx.AsyncClient, redis_async: AsyncRedis
+    client: httpx.AsyncClient, state_async: AsyncStateStore
 ) -> None:
     await _login(client)
     session_id = client.cookies.get("session")
     assert session_id
-    await redis_async.delete(f"{SESSION_KEY_PREFIX}{session_id}")
+    await state_async.delete(f"{SESSION_KEY_PREFIX}{session_id}")
     response = await client.get("/api/session", headers=JSON_HEADERS)
     assert response.status_code == 401
 
@@ -502,10 +477,10 @@ async def test_login_and_static_html_have_no_inline_script(client: httpx.AsyncCl
 
 
 async def test_sync_and_async_fake_clients_share_server(
-    redis_async: AsyncRedis, redis_sync: SyncRedis
+    state_async: AsyncStateStore, state_sync: StateStore
 ) -> None:
-    await redis_async.set("shared-key", "shared-value")
-    sync_kv = cast("_SyncKV", redis_sync)
+    await state_async.set("shared-key", "shared-value")
+    sync_kv = cast("_SyncKV", state_sync)
     assert sync_kv.get("shared-key") == "shared-value"
 
 

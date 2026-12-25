@@ -68,6 +68,8 @@ from jsonschema import Draft202012Validator
 from jsonschema.exceptions import ValidationError
 from pydantic import PrivateAttr
 
+from custom_mcp.account_tools import AccountCallError, resolve_account_and_arguments
+from custom_mcp.accounts import account_context
 from custom_mcp.plugins.host import PluginCallError, PluginHost
 from custom_mcp.plugins.runtime import PluginRuntime
 from mcp_plugin_sdk import Status, Tool
@@ -77,10 +79,11 @@ RETRYABLE_SUFFIX = " (retryable)"
 _INVALID_ARGUMENTS = "invalid_arguments"
 _INTERNAL_ERROR = "internal_error"
 # Host failures that are transient and therefore worth retrying.
-_RETRYABLE_HOST_KINDS = frozenset({"timeout", "plugin_overloaded"})
+_RETRYABLE_HOST_KINDS = frozenset({"timeout", "plugin_overloaded", "busy"})
 
 #: Captures the slug's current secret strings for one tool run.
 SecretsProvider = Callable[[], Awaitable[tuple[str, ...]]]
+EnsureLoaded = Callable[[str], Awaitable[PluginRuntime | None]]
 #: Redacts one rendered failure text against a captured secret set (pure).
 Redact = Callable[[str, Sequence[str]], str]
 
@@ -128,6 +131,7 @@ class _PluginTool(FastMCPTool):
     _validator: Draft202012Validator = PrivateAttr()
     _secrets: SecretsProvider | None = PrivateAttr(default=None)
     _redact: Redact | None = PrivateAttr(default=None)
+    _ensure_loaded: EnsureLoaded | None = PrivateAttr(default=None)
 
     def __init__(
         self,
@@ -137,6 +141,7 @@ class _PluginTool(FastMCPTool):
         runtime: PluginRuntime,
         secrets: SecretsProvider | None = None,
         redact: Redact | None = None,
+        ensure_loaded: EnsureLoaded | None = None,
     ) -> None:
         super().__init__(
             name=tool.name,
@@ -145,9 +150,11 @@ class _PluginTool(FastMCPTool):
         )
         self._host = host
         self._runtime = runtime
-        self._validator = Draft202012Validator(tool.input_schema)
+        base = runtime.base_tool(tool.name) or tool
+        self._validator = Draft202012Validator(base.input_schema)
         self._secrets = secrets
         self._redact = redact
+        self._ensure_loaded = ensure_loaded
 
     async def _capture_secrets(self) -> tuple[str, ...] | None:
         """Capture the slug's current secrets; ``None`` means capture failed.
@@ -190,7 +197,16 @@ class _PluginTool(FastMCPTool):
         captured = (
             await self._capture_secrets() if self._redact is not None else None
         )
-        error = _first_argument_error(self._validator, arguments)
+        runtime = self._runtime
+        base = runtime.base_tool(self.name)
+        base_schema = base.input_schema if base is not None else self.parameters
+        try:
+            cleaned, account_id = resolve_account_and_arguments(
+                self.name, base_schema, arguments, runtime.accounts
+            )
+        except AccountCallError as exc:
+            raise ToolError(_failure_text(exc.code, exc.message)) from None
+        error = _first_argument_error(Draft202012Validator(base_schema), cleaned)
         if error is not None:
             raise ToolError(
                 _failure_text(
@@ -198,19 +214,29 @@ class _PluginTool(FastMCPTool):
                 )
             )
 
-        if self._runtime.status is Status.NOT_CONNECTED:
+        status = runtime.status_for(account_id)
+        if (
+            runtime.instance is None
+            and self._ensure_loaded is not None
+        ):
+            loaded = await self._ensure_loaded(runtime.slug)
+            if loaded is not None:
+                runtime = loaded
+                status = runtime.status_for(account_id)
+        if status is Status.NOT_CONNECTED:
             raise ToolError(
                 _failure_text(
                     "not_connected",
-                    f"Plugin '{self._runtime.slug}' is not connected. "
+                    f"Plugin '{runtime.slug}' is not connected. "
                     "Reconnect it in the dashboard.",
                 )
             )
 
         try:
-            result = await self._host.call(
-                self._runtime, "invoke_tool", self.name, arguments
-            )
+            with account_context(account_id):
+                result = await self._host.call(
+                    runtime, "invoke_tool", self.name, cleaned
+                )
         except PluginCallError as exc:
             # ``safe_message`` is already host-sanitized (no plugin text), but
             # redact the whole rendered failure defensively against a rotated
@@ -274,6 +300,7 @@ def build_plugin_app(
     *,
     secrets: SecretsProvider | None = None,
     redact: Redact | None = None,
+    ensure_loaded: EnsureLoaded | None = None,
 ) -> StarletteWithLifespan:
     """Build the streamable-HTTP FastMCP app for one immutable plugin runtime.
 
@@ -294,6 +321,7 @@ def build_plugin_app(
                 runtime=runtime,
                 secrets=secrets,
                 redact=redact,
+                ensure_loaded=ensure_loaded,
             )
         )
     return server.http_app(path="/", stateless_http=True, json_response=True)

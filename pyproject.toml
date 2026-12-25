@@ -13,12 +13,12 @@ authors = [{ name = "Custom MCP" }]
 dependencies = [
     "fastmcp==2.14.7",
     "starlette>=0.37",
-    "redis>=5",
     "requests>=2.31",
     "jsonschema>=4.20",
     "python-multipart>=0.0.9",
     "uvicorn>=0.30",
     "quickjs-ng==0.18.0.2",
+    "cryptography>=42",
 ]
 
 [project.scripts]
@@ -28,7 +28,6 @@ custom-mcp = "custom_mcp.main:run"
 dev = [
     "pytest>=8",
     "pytest-asyncio>=0.24",
-    "fakeredis[lua]>=2.20",
     "httpx>=0.27",
     "ruff>=0.6",
     "mypy>=1.11",
@@ -64,7 +63,7 @@ warn_unused_ignores = true
 files = ["src", "tests"]
 
 [[tool.mypy.overrides]]
-module = ["fakeredis.*", "quickjs.*"]
+module = ["quickjs.*"]
 ignore_missing_imports = true
 
 [[tool.mypy.overrides]]

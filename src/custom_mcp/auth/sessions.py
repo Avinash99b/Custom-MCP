@@ -1,6 +1,7 @@
 """Dashboard session storage and hardened cookie construction.
 
-Sessions are random, server-side, and stored in Redis under ``core:session:{id}``
+Sessions are random, server-side, and stored in the SQLite state database
+under ``core:session:{id}``
 with a sliding-free absolute TTL. Only this module knows the cookie name and
 attributes.
 """
@@ -13,7 +14,7 @@ import time
 from dataclasses import dataclass
 from http.cookies import SimpleCookie
 
-from custom_mcp.storage.redis_client import AsyncRedis
+from custom_mcp.storage.state import AsyncStateStore
 
 SESSION_COOKIE_NAME = "session"
 SESSION_KEY_PREFIX = "core:session:"
@@ -51,8 +52,8 @@ def _build_cookie(
 class SessionService:
     """Create, look up and revoke dashboard sessions and their cookies."""
 
-    def __init__(self, redis: AsyncRedis, *, ttl_seconds: int, cookie_secure: bool) -> None:
-        self._redis = redis
+    def __init__(self, state: AsyncStateStore, *, ttl_seconds: int, cookie_secure: bool) -> None:
+        self._state = state
         self._ttl_seconds = ttl_seconds
         self._cookie_secure = cookie_secure
 
@@ -68,14 +69,14 @@ class SessionService:
         """Create a new session and return its opaque id."""
         session_id = secrets.token_urlsafe(32)
         payload = json.dumps({"created_at": time.time()})
-        await self._redis.set(self._key(session_id), payload, ex=self._ttl_seconds)
+        await self._state.set(self._key(session_id), payload, ex=self._ttl_seconds)
         return session_id
 
     async def get(self, session_id: str) -> Session | None:
         """Return the session for ``session_id``, or ``None`` if missing/expired."""
         if not session_id:
             return None
-        raw = await self._redis.get(self._key(session_id))
+        raw = await self._state.get(self._key(session_id))
         if raw is None:
             return None
         try:
@@ -89,7 +90,7 @@ class SessionService:
         """Revoke a session if it exists."""
         if not session_id:
             return
-        await self._redis.delete(self._key(session_id))
+        await self._state.delete(self._key(session_id))
 
     def build_cookie(self, session_id: str) -> str:
         """Build a hardened ``Set-Cookie`` value for a new session."""

@@ -25,7 +25,7 @@ import pytest_asyncio
 from starlette.applications import Starlette
 
 from custom_mcp.config import Settings
-from custom_mcp.storage.redis_client import AsyncRedis
+from custom_mcp.storage.state import AsyncStateStore
 from tests.helpers import TEST_BASE_URL, TEST_SECRET, build_plugin_zip
 
 AUTH = {"Authorization": f"Bearer {TEST_SECRET}"}
@@ -250,7 +250,7 @@ async def _connect_api_key(client: httpx.AsyncClient, slug: str) -> httpx.Respon
     )
 
 
-async def _state(redis: AsyncRedis, settings: Settings) -> dict[str, Any]:
+async def _state(redis: AsyncStateStore, settings: Settings) -> dict[str, Any]:
     data_dir = Path(settings.DATA_DIR)
     keys = sorted([key async for key in redis.scan_iter(match="*")])
     packages = data_dir / "packages"
@@ -293,7 +293,7 @@ async def test_export_package_bytes_are_identical(
 
 
 async def test_round_trip_data_secrets_mode_version(
-    plugin_client: httpx.AsyncClient, redis_async: AsyncRedis
+    plugin_client: httpx.AsyncClient, state_async: AsyncStateStore
 ) -> None:
     imported = await _import(
         plugin_client,
@@ -303,15 +303,15 @@ async def test_round_trip_data_secrets_mode_version(
     )
     assert imported.status_code == 201
     assert (await _connect_api_key(plugin_client, "roundtrip")).status_code == 200
-    await redis_async.set("plugin:roundtrip:data:counter", json.dumps(7))
-    await redis_async.set("plugin:roundtrip:secret:token", json.dumps("tok"))
+    await state_async.set("plugin:roundtrip:data:counter", json.dumps(7))
+    await state_async.set("plugin:roundtrip:secret:token", json.dumps("tok"))
 
     backup = await _backup(plugin_client)
     assert backup.status_code == 200
     assert (
         await plugin_client.delete("/api/plugins/roundtrip", headers=AUTH)
     ).status_code == 204
-    assert await redis_async.get("core:plugin:roundtrip:meta") is None
+    assert await state_async.get("core:plugin:roundtrip:meta") is None
 
     response = await _restore(plugin_client, backup.content, mode="replace")
     assert response.status_code == 200
@@ -319,12 +319,12 @@ async def test_round_trip_data_secrets_mode_version(
     assert body["restored"] == ["roundtrip"]
     assert body["results"][0]["status"] == "connected"
 
-    assert await redis_async.get("plugin:roundtrip:data:counter") == json.dumps(7)
-    assert await redis_async.get("plugin:roundtrip:secret:core.api_key") == json.dumps(
+    assert await state_async.get("plugin:roundtrip:data:counter") == json.dumps(7)
+    assert await state_async.get("plugin:roundtrip:secret:core.api_key") == json.dumps(
         API_KEY
     )
-    assert await redis_async.get("plugin:roundtrip:secret:token") == json.dumps("tok")
-    meta = json.loads(await redis_async.get("core:plugin:roundtrip:meta") or "{}")
+    assert await state_async.get("plugin:roundtrip:secret:token") == json.dumps("tok")
+    meta = json.loads(await state_async.get("core:plugin:roundtrip:meta") or "{}")
     assert meta["auth_mode"] == "api_key"
     assert meta["version"] == "1.0.0"
 
@@ -333,21 +333,24 @@ async def test_round_trip_data_secrets_mode_version(
 
 
 async def test_ttl_keys_are_excluded(
-    plugin_client: httpx.AsyncClient, redis_async: AsyncRedis
+    plugin_client: httpx.AsyncClient, state_async: AsyncStateStore
 ) -> None:
     assert (await _import(plugin_client, build_plugin_zip(slug="demo"))).status_code == 201
-    await redis_async.set("plugin:demo:data:keep", json.dumps(1))
-    await redis_async.set("plugin:demo:data:temp", json.dumps(2), ex=3600)
-    await redis_async.set("plugin:demo:secret:keep", json.dumps("k"))
-    await redis_async.set("plugin:demo:secret:temp", json.dumps("t"), ex=3600)
+    await state_async.set("plugin:demo:data:keep", json.dumps(1))
+    await state_async.set("plugin:demo:data:temp", json.dumps(2), ex=3600)
+    await state_async.set("plugin:demo:secret:keep", json.dumps("k"))
+    await state_async.set("plugin:demo:secret:temp", json.dumps("t"), ex=3600)
 
     backup = await _backup(plugin_client)
     assert backup.status_code == 200
     with _open_zip(backup.content) as archive:
-        data = json.loads(archive.read("plugins/demo/data.json"))
-        secrets = json.loads(archive.read("plugins/demo/secrets.json"))
+        descriptor = json.loads(archive.read("backup.json"))
+        data = json.loads(archive.read("plugins/demo/accounts/default/data.json"))
+        secrets = json.loads(archive.read("plugins/demo/accounts/default/secrets.json"))
+    assert descriptor["format_version"] == 2
     assert data == {"keep": 1}
-    assert secrets == {"keep": "k"}
+    assert set(secrets) == {"keep"}
+    assert secrets["keep"] != json.dumps("k")
 
 
 # --- 4. plaintext archive ---------------------------------------------------
@@ -369,11 +372,15 @@ async def test_backup_is_plaintext_and_declares_unencrypted(
     backup = await _backup(plugin_client)
     with _open_zip(backup.content) as archive:
         descriptor = json.loads(archive.read("backup.json"))
-        raw_secrets = archive.read("plugins/plaintext/secrets.json")
-    assert descriptor["format_version"] == 1
-    assert descriptor["encrypted"] is False
-    # The credential is readable plaintext in the archive.
-    assert API_KEY.encode() in raw_secrets
+        raw_secrets = archive.read(
+            "plugins/plaintext/accounts/default/secrets.json"
+        )
+    assert descriptor["format_version"] == 2
+    assert descriptor["encrypted"] is True
+    assert descriptor.get("check_value")
+    # New backups keep credentials encrypted; the plaintext key never appears.
+    assert API_KEY.encode() not in raw_secrets
+    assert b"core.api_key" in raw_secrets
 
 
 # --- 5. subset export and unknown slug --------------------------------------
@@ -405,11 +412,11 @@ async def test_subset_export_and_unknown_slug(
 
 
 async def test_invalid_archives_write_nothing(
-    plugin_client: httpx.AsyncClient, redis_async: AsyncRedis, settings: Settings
+    plugin_client: httpx.AsyncClient, state_async: AsyncStateStore, settings: Settings
 ) -> None:
     assert (await _import(plugin_client, build_plugin_zip(slug="demo"))).status_code == 201
-    await redis_async.set("plugin:demo:data:keep", json.dumps(1))
-    before = await _state(redis_async, settings)
+    await state_async.set("plugin:demo:data:keep", json.dumps(1))
+    before = await _state(state_async, settings)
 
     variants = [
         b"not a zip archive",
@@ -427,7 +434,7 @@ async def test_invalid_archives_write_nothing(
         assert response.status_code == 422, response.text
         assert response.json()["error"]["code"] == "invalid_plugin"
         assert response.headers["cache-control"] == "no-store"
-        assert await _state(redis_async, settings) == before
+        assert await _state(state_async, settings) == before
 
 
 # --- 7. encrypted rejected --------------------------------------------------
@@ -444,41 +451,41 @@ async def test_encrypted_backup_is_rejected(plugin_client: httpx.AsyncClient) ->
 
 
 async def test_skip_replace_and_selective_restore(
-    plugin_client: httpx.AsyncClient, redis_async: AsyncRedis
+    plugin_client: httpx.AsyncClient, state_async: AsyncStateStore
 ) -> None:
     assert (await _import(plugin_client, build_plugin_zip(slug="alpha"))).status_code == 201
     assert (await _import(plugin_client, build_plugin_zip(slug="beta"))).status_code == 201
-    await redis_async.set("plugin:alpha:data:k", json.dumps("v1"))
-    await redis_async.set("plugin:beta:data:k", json.dumps("v1"))
+    await state_async.set("plugin:alpha:data:k", json.dumps("v1"))
+    await state_async.set("plugin:beta:data:k", json.dumps("v1"))
     backup = await _backup(plugin_client)
     assert backup.status_code == 200
 
-    await redis_async.set("plugin:alpha:data:k", json.dumps("changed"))
-    await redis_async.set("plugin:beta:data:k", json.dumps("changed"))
+    await state_async.set("plugin:alpha:data:k", json.dumps("changed"))
+    await state_async.set("plugin:beta:data:k", json.dumps("changed"))
 
     skipped = await _restore(plugin_client, backup.content, mode="skip")
     assert skipped.status_code == 200
     assert sorted(skipped.json()["skipped"]) == ["alpha", "beta"]
     assert skipped.json()["restored"] == []
-    assert await redis_async.get("plugin:alpha:data:k") == json.dumps("changed")
-    assert await redis_async.get("plugin:beta:data:k") == json.dumps("changed")
+    assert await state_async.get("plugin:alpha:data:k") == json.dumps("changed")
+    assert await state_async.get("plugin:beta:data:k") == json.dumps("changed")
 
     replaced = await _restore(plugin_client, backup.content, mode="replace")
     assert replaced.status_code == 200
     assert sorted(replaced.json()["restored"]) == ["alpha", "beta"]
-    assert await redis_async.get("plugin:alpha:data:k") == json.dumps("v1")
-    assert await redis_async.get("plugin:beta:data:k") == json.dumps("v1")
+    assert await state_async.get("plugin:alpha:data:k") == json.dumps("v1")
+    assert await state_async.get("plugin:beta:data:k") == json.dumps("v1")
 
-    await redis_async.set("plugin:alpha:data:k", json.dumps("changed2"))
-    await redis_async.set("plugin:beta:data:k", json.dumps("changed2"))
+    await state_async.set("plugin:alpha:data:k", json.dumps("changed2"))
+    await state_async.set("plugin:beta:data:k", json.dumps("changed2"))
     selective = await _restore(
         plugin_client, backup.content, mode="replace", slugs="alpha"
     )
     assert selective.status_code == 200
     assert selective.json()["restored"] == ["alpha"]
     assert [entry["slug"] for entry in selective.json()["results"]] == ["alpha"]
-    assert await redis_async.get("plugin:alpha:data:k") == json.dumps("v1")
-    assert await redis_async.get("plugin:beta:data:k") == json.dumps("changed2")
+    assert await state_async.get("plugin:alpha:data:k") == json.dumps("v1")
+    assert await state_async.get("plugin:beta:data:k") == json.dumps("changed2")
 
 
 async def test_restore_unknown_filter_slug_is_404(
@@ -495,27 +502,27 @@ async def test_restore_unknown_filter_slug_is_404(
 
 
 async def test_replace_wipes_absent_keys(
-    plugin_client: httpx.AsyncClient, redis_async: AsyncRedis
+    plugin_client: httpx.AsyncClient, state_async: AsyncStateStore
 ) -> None:
     assert (await _import(plugin_client, build_plugin_zip(slug="demo"))).status_code == 201
-    await redis_async.set("plugin:demo:data:keep", json.dumps(1))
+    await state_async.set("plugin:demo:data:keep", json.dumps(1))
     backup = await _backup(plugin_client)
 
-    await redis_async.set("plugin:demo:data:keep", json.dumps("changed"))
-    await redis_async.set("plugin:demo:data:extra", json.dumps(2))
+    await state_async.set("plugin:demo:data:keep", json.dumps("changed"))
+    await state_async.set("plugin:demo:data:extra", json.dumps(2))
 
     response = await _restore(plugin_client, backup.content, mode="replace")
     assert response.status_code == 200
     assert response.json()["restored"] == ["demo"]
-    assert await redis_async.get("plugin:demo:data:keep") == json.dumps(1)
-    assert await redis_async.get("plugin:demo:data:extra") is None
+    assert await state_async.get("plugin:demo:data:keep") == json.dumps(1)
+    assert await state_async.get("plugin:demo:data:extra") is None
 
 
 # --- 10. per-plugin isolation -----------------------------------------------
 
 
 async def test_per_plugin_failure_is_isolated(
-    plugin_client: httpx.AsyncClient, redis_async: AsyncRedis
+    plugin_client: httpx.AsyncClient, state_async: AsyncStateStore
 ) -> None:
     assert (await _import(plugin_client, build_plugin_zip(slug="good"))).status_code == 201
     bad = build_plugin_zip(
@@ -572,7 +579,7 @@ async def test_on_restore_failure_is_non_fatal(
 
 
 async def test_restore_no_ttl_starts_disconnected_then_reconnects(
-    plugin_client: httpx.AsyncClient, redis_async: AsyncRedis
+    plugin_client: httpx.AsyncClient, state_async: AsyncStateStore
 ) -> None:
     imported = await _import(
         plugin_client,
@@ -582,7 +589,7 @@ async def test_restore_no_ttl_starts_disconnected_then_reconnects(
     )
     assert imported.status_code == 201
     assert (await _connect_api_key(plugin_client, "reconnect")).status_code == 200
-    await redis_async.set("plugin:reconnect:data:counter", json.dumps(3))
+    await state_async.set("plugin:reconnect:data:counter", json.dumps(3))
 
     backup = await _backup(plugin_client)
     assert (await plugin_client.delete("/api/plugins/reconnect", headers=AUTH)).status_code == 204
@@ -594,8 +601,8 @@ async def test_restore_no_ttl_starts_disconnected_then_reconnects(
     assert body["results"][0]["status"] == "connected"
 
     # Restored values carry no TTL.
-    assert await redis_async.ttl("plugin:reconnect:data:counter") == -1
-    assert await redis_async.ttl("plugin:reconnect:secret:core.api_key") == -1
+    assert await state_async.ttl("plugin:reconnect:data:counter") == -1
+    assert await state_async.ttl("plugin:reconnect:secret:core.api_key") == -1
 
     module = sys.modules["mcp_plugin_reconnect.plugin"]
     # ``on_restore`` observed zero connects: the plugin was installed without
@@ -603,7 +610,7 @@ async def test_restore_no_ttl_starts_disconnected_then_reconnects(
     assert module.RESTORE_OBSERVED == [0]
     # It was reconnected exactly once afterwards, with the stored auth mode.
     assert module.CONNECT_CALLS == ["connect"]
-    meta = json.loads(await redis_async.get("core:plugin:reconnect:meta") or "{}")
+    meta = json.loads(await state_async.get("core:plugin:reconnect:meta") or "{}")
     assert meta["status"] == "connected"
     assert meta["auth_mode"] == "api_key"
 
@@ -669,11 +676,11 @@ class Plugin(MCPPlugin):
 
 
 async def test_failed_replace_retains_the_working_plugin(
-    plugin_client: httpx.AsyncClient, redis_async: AsyncRedis
+    plugin_client: httpx.AsyncClient, state_async: AsyncStateStore
 ) -> None:
     # A working plugin with state ...
     assert (await _import(plugin_client, build_plugin_zip(slug="demo"))).status_code == 201
-    await redis_async.set("plugin:demo:data:keep", json.dumps("original"))
+    await state_async.set("plugin:demo:data:keep", json.dumps("original"))
 
     # ... replaced by a valid-looking package whose constructor always crashes.
     broken = _restore_zip(
@@ -692,11 +699,11 @@ async def test_failed_replace_retains_the_working_plugin(
     detail = await plugin_client.get("/api/plugins/demo", headers=AUTH)
     assert detail.status_code == 200
     assert detail.json()["load_state"] == "loaded"
-    assert await redis_async.get("plugin:demo:data:keep") == json.dumps("original")
+    assert await state_async.get("plugin:demo:data:keep") == json.dumps("original")
 
 
 async def test_restore_resets_auth_mode_to_the_snapshot(
-    plugin_client: httpx.AsyncClient, redis_async: AsyncRedis
+    plugin_client: httpx.AsyncClient, state_async: AsyncStateStore
 ) -> None:
     imported = await _import(
         plugin_client,
@@ -711,17 +718,17 @@ async def test_restore_resets_auth_mode_to_the_snapshot(
 
     # The live plugin is connected after the snapshot.
     assert (await _connect_api_key(plugin_client, "modekeep")).status_code == 200
-    meta = json.loads(await redis_async.get("core:plugin:modekeep:meta") or "{}")
+    meta = json.loads(await state_async.get("core:plugin:modekeep:meta") or "{}")
     assert meta["auth_mode"] == "api_key"
 
     response = await _restore(plugin_client, backup.content, mode="replace")
     assert response.status_code == 200
     assert response.json()["restored"] == ["modekeep"]
 
-    meta = json.loads(await redis_async.get("core:plugin:modekeep:meta") or "{}")
+    meta = json.loads(await state_async.get("core:plugin:modekeep:meta") or "{}")
     assert meta["auth_mode"] is None
     assert meta["status"] == "not_connected"
-    assert await redis_async.get("plugin:modekeep:secret:core.api_key") is None
+    assert await state_async.get("plugin:modekeep:secret:core.api_key") is None
 
 
 async def test_none_auth_installs_without_auto_connect_then_connects(
@@ -851,11 +858,11 @@ def _valid_members(slug: str = "demo") -> list[tuple[str, bytes]]:
 
 
 async def test_outer_archive_validation_rejects_extras_dupes_and_corruption(
-    plugin_client: httpx.AsyncClient, redis_async: AsyncRedis
+    plugin_client: httpx.AsyncClient, state_async: AsyncStateStore
 ) -> None:
     assert (await _import(plugin_client, build_plugin_zip(slug="demo"))).status_code == 201
-    await redis_async.set("plugin:demo:data:keep", json.dumps(1))
-    before = await redis_async.get("plugin:demo:data:keep")
+    await state_async.set("plugin:demo:data:keep", json.dumps(1))
+    before = await state_async.get("plugin:demo:data:keep")
 
     # An unexpected extra member.
     extra = _raw_zip([*_valid_members(), ("unexpected.txt", b"garbage")])
@@ -872,7 +879,7 @@ async def test_outer_archive_validation_rejects_extras_dupes_and_corruption(
         response = await _restore(plugin_client, data, mode="replace")
         assert response.status_code == 422, response.text
         assert response.json()["error"]["code"] == "invalid_plugin"
-        assert await redis_async.get("plugin:demo:data:keep") == before
+        assert await state_async.get("plugin:demo:data:keep") == before
 
 
 # --- 15. concurrent restores of one plugin are serialized -------------------
@@ -906,7 +913,7 @@ def _archive(slug: str, version: str, marker: str, key: str) -> bytes:
 async def test_concurrent_restores_of_one_plugin_are_serialized(
     app: Starlette,
     plugin_client: httpx.AsyncClient,
-    redis_async: AsyncRedis,
+    state_async: AsyncStateStore,
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
     archive_v2 = _archive("conc", "2.0.0", "marker-A", "key-A")
@@ -942,8 +949,8 @@ async def test_concurrent_restores_of_one_plugin_are_serialized(
 
     final = await plugin_client.get("/api/plugins/conc", headers=AUTH)
     assert final.json()["manifest"]["version"] == "3.0.0"
-    marker = await redis_async.get("plugin:conc:data:marker")
-    stored_key = await redis_async.get("plugin:conc:secret:core.api_key")
+    marker = await state_async.get("plugin:conc:data:marker")
+    stored_key = await state_async.get("plugin:conc:secret:core.api_key")
     assert json.loads(marker or '""') == "marker-B"
     assert json.loads(stored_key or '""') == "key-B"
 
@@ -992,7 +999,7 @@ class Plugin(MCPPlugin):
 
 
 async def test_constructor_rotation_does_not_leak_cached_secret(
-    plugin_client: httpx.AsyncClient, redis_async: AsyncRedis
+    plugin_client: httpx.AsyncClient, state_async: AsyncStateStore
 ) -> None:
     imported = await _import(
         plugin_client,
@@ -1003,12 +1010,12 @@ async def test_constructor_rotation_does_not_leak_cached_secret(
     assert backup.status_code == 200
 
     original = "dummy-constructor-cached-prewipe-token"
-    await redis_async.set("plugin:rotating:secret:token", json.dumps(original))
+    await state_async.set("plugin:rotating:secret:token", json.dumps(original))
 
     response = await _restore(plugin_client, backup.content, mode="replace")
     assert response.status_code == 200
     assert response.json()["restored"] == ["rotating"]
-    assert await redis_async.get("plugin:rotating:secret:token") != json.dumps(original)
+    assert await state_async.get("plugin:rotating:secret:token") != json.dumps(original)
 
     detail = await plugin_client.get("/api/plugins/rotating", headers=AUTH)
     assert detail.status_code == 200
@@ -1079,7 +1086,7 @@ async def test_restore_serializes_with_concurrent_import(
 async def test_cancelled_restore_settles_write_worker_under_lock(
     app: Starlette,
     plugin_client: httpx.AsyncClient,
-    redis_async: AsyncRedis,
+    state_async: AsyncStateStore,
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
     service = app.state.restore
@@ -1088,12 +1095,12 @@ async def test_cancelled_restore_settles_write_worker_under_lock(
     original_write = service._write_state
     calls = {"n": 0}
 
-    def blocking_write(slug: str, data: Any, secrets: Any) -> None:
+    def blocking_write(plugin: Any) -> None:
         calls["n"] += 1
         if calls["n"] == 1:
             started.set()
             release.wait(10)
-        original_write(slug, data, secrets)
+        original_write(plugin)
 
     monkeypatch.setattr(service, "_write_state", blocking_write)
 
@@ -1122,8 +1129,8 @@ async def test_cancelled_restore_settles_write_worker_under_lock(
 
     detail = await plugin_client.get("/api/plugins/cancelrace", headers=AUTH)
     assert detail.json()["manifest"]["version"] == "3.0.0"
-    marker = await redis_async.get("plugin:cancelrace:data:marker")
-    key = await redis_async.get("plugin:cancelrace:secret:core.api_key")
+    marker = await state_async.get("plugin:cancelrace:data:marker")
+    key = await state_async.get("plugin:cancelrace:secret:core.api_key")
     assert json.loads(marker or '""') == "data-B"
     assert json.loads(key or '""') == "key-B"
 
@@ -1145,7 +1152,7 @@ _ROTATING_ARCHIVE_DESCRIPTOR = json.dumps(
 async def test_cancelled_install_retains_pre_constructor_secrets(
     app: Starlette,
     plugin_client: httpx.AsyncClient,
-    redis_async: AsyncRedis,
+    state_async: AsyncStateStore,
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
     manager = app.state.plugin_manager
@@ -1165,7 +1172,7 @@ async def test_cancelled_install_retains_pre_constructor_secrets(
         }
     )
     # The replacement constructor will cache this live token and then rotate it.
-    await redis_async.set("plugin:rotcancel:secret:token", json.dumps(live))
+    await state_async.set("plugin:rotcancel:secret:token", json.dumps(live))
 
     real_install = manager.install
 

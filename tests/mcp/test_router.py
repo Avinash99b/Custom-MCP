@@ -421,12 +421,13 @@ async def test_unmount_unknown_is_a_noop_and_shutdown_empty_is_safe() -> None:
     assert router.mounted_slugs == ()
 
 
-async def test_mount_skips_a_runtime_without_an_instance() -> None:
+async def test_mount_allows_cached_tools_without_an_instance() -> None:
     router = MCPRouter(cast("PluginHost", _StubHost()))
     runtime = _runtime([Tool(name="echo", description="Echo.", input_schema=ECHO_SCHEMA)])
     runtime.instance = None
-    assert await router.mount(runtime) is False
-    assert router.is_mounted("demo") is False
+    assert await router.mount(runtime) is True
+    assert router.is_mounted("demo") is True
+    await router.shutdown()
 
 
 async def test_on_runtime_change_mounts_and_unmounts() -> None:

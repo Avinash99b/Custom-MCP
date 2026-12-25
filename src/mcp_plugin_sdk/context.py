@@ -41,6 +41,14 @@ class PluginContext:
     secrets: Storage
     log: Callable[[str, str], None]
     callback_url: str
+    account_resolver: Callable[[], str] | None = None
+
+    @property
+    def account_id(self) -> str:
+        """The account id active for the current call (``default`` when unset)."""
+        if self.account_resolver is None:
+            return "default"
+        return self.account_resolver()
 
 
 __all__ = ["PluginContext", "Storage"]

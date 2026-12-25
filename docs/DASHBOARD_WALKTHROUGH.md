@@ -13,7 +13,7 @@ drives the real static UI against the real REST API and the real MCP endpoint.
 
 You need:
 
-- a Redis server reachable at `REDIS_URL` (default `redis://localhost:6379/0`);
+- a writable `DATA_DIR` (default `./data`) for the SQLite state database and plugin files;
 - an owner secret of at least 16 characters, exported as `MCP_SECRET`;
 - `BASE_URL` set to the origin you will open in the browser (for local use,
   `http://localhost:8000`);

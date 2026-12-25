@@ -727,7 +727,7 @@ class SupabasePlugin(MCPPlugin):
 
     def __init__(self, ctx: PluginContext) -> None:
         super().__init__(ctx)
-        self._last_status: Status = Status.NOT_CONNECTED
+        self._statuses: dict[str, Status] = {}
 
     # --- required methods --------------------------------------------
 
@@ -751,10 +751,10 @@ class SupabasePlugin(MCPPlugin):
 
     def connect(self) -> ConnectResult:
         if self._api_key() is None:
-            self._last_status = Status.NOT_CONNECTED
+            self._statuses[self.ctx.account_id] = Status.NOT_CONNECTED
             return ConnectResult(status=Status.NOT_CONNECTED, message="No API key.")
         status = self._probe()
-        self._last_status = status
+        self._statuses[self.ctx.account_id] = status
         messages = {
             Status.CONNECTED: "Connected with the stored Supabase access token.",
             Status.AUTH_EXPIRED: "Supabase rejected the access token.",
@@ -766,10 +766,10 @@ class SupabasePlugin(MCPPlugin):
 
     def ping(self) -> Status:
         if self._api_key() is None:
-            self._last_status = Status.NOT_CONNECTED
+            self._statuses[self.ctx.account_id] = Status.NOT_CONNECTED
             return Status.NOT_CONNECTED
         status = self._probe()
-        self._last_status = status
+        self._statuses[self.ctx.account_id] = status
         return status
 
     def invoke_tool(self, name: str, args: dict[str, Any]) -> ToolResult:
@@ -870,7 +870,9 @@ class SupabasePlugin(MCPPlugin):
         key = self._api_key()
         return {
             "mode": AuthMode.API_KEY.value,
-            "connected": key is not None and self._last_status is Status.CONNECTED,
+            "connected": key is not None and self._statuses.get(
+                self.ctx.account_id, Status.NOT_CONNECTED
+            ) is Status.CONNECTED,
             "credential_present": key is not None,
         }
 

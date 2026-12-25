@@ -1,30 +1,18 @@
-"""Concurrent periodic health pings and the connection state machine.
+"""Per-account health checks with a slow jittered timer.
 
-The scheduler only observes plugins that are loaded and currently
-``connected`` or ``auth_expired``. Pings run concurrently through the
-:class:`~custom_mcp.plugins.host.PluginHost` (which enforces the per-plugin
-semaphore and timeout), so a hung plugin cannot block another. Cycles never
-overlap: a tick is skipped while a cycle is still running.
-
-Every observation is encoded as one of three outcomes:
-
-* ``connected`` -- reset both failure counters and clear ``last_error``;
-* transient (``error`` status, timeout, exception, overload) -- keep the
-  current status and increment only ``transient_error_count``;
-* hard (``not_connected`` or an unrefreshable ``auth_expired``) -- increment
-  ``fail_count`` and, at the configured threshold, change the status.
-
-A result is applied only while the runtime that produced it is still the
-manager's current generation and the plugin is still loaded with a pingable
-status, so a ping that raced a disconnect/replacement is discarded.
+The timer (default 900 seconds) checks one account at a time with a bounded
+timeout. Status, failure counters and last-ping time are stored per account, so
+a failure on one account never changes another. Cycles never overlap.
 """
 
 from __future__ import annotations
 
 import asyncio
+import random
 from datetime import UTC, datetime
 from typing import Any
 
+from custom_mcp.accounts import account_context
 from custom_mcp.logging import get_logger
 from custom_mcp.plugins.host import PluginCallError, PluginHost
 from custom_mcp.plugins.manager import PluginManager
@@ -33,9 +21,7 @@ from mcp_plugin_sdk import Status
 
 logger = get_logger("health")
 
-#: Persisted statuses that are eligible for an active health probe.
 _PINGABLE_STATUSES = frozenset({Status.CONNECTED.value, Status.AUTH_EXPIRED.value})
-
 _PING_TIMEOUT_MESSAGE = "Plugin health check failed."
 
 
@@ -48,8 +34,6 @@ def _as_int(value: Any) -> int:
 
 
 class HealthScheduler:
-    """Periodically ping eligible plugins and drive connection status."""
-
     def __init__(
         self,
         manager: PluginManager,
@@ -73,34 +57,26 @@ class HealthScheduler:
 
     @property
     def running(self) -> bool:
-        """Whether the background cycle loop is currently active."""
         return self._task is not None and not self._task.done()
 
     @property
     def interval(self) -> float:
-        """Seconds between scheduled cycles."""
         return self._interval
 
     @property
     def timeout(self) -> float:
-        """Per-ping host timeout in seconds."""
         return self._timeout
 
     @property
     def threshold(self) -> int:
-        """Hard-failure count that changes the status."""
         return self._threshold
 
-    # --- lifecycle ------------------------------------------------------
-
     async def start(self) -> None:
-        """Start the background cycle loop (idempotent)."""
         if self._task is not None and not self._task.done():
             return
         self._task = asyncio.create_task(self._loop(), name="custom-mcp-health")
 
     async def stop(self) -> None:
-        """Cancel and await the background loop; no ping runs afterwards."""
         task = self._task
         self._task = None
         if task is None:
@@ -116,7 +92,8 @@ class HealthScheduler:
 
     async def _loop(self) -> None:
         while True:
-            await asyncio.sleep(self._interval)
+            jitter = self._interval * random.uniform(0.85, 1.15)
+            await asyncio.sleep(max(0.005, jitter))
             try:
                 await self.run_cycle()
             except asyncio.CancelledError:
@@ -124,201 +101,277 @@ class HealthScheduler:
             except Exception:
                 logger.warning("health_cycle_failed", exc_info=True)
 
-    # --- cycle ----------------------------------------------------------
-
     async def run_cycle(self) -> None:
-        """Ping every eligible plugin once, concurrently; skip if one is running."""
+        """Check every eligible account sequentially, one at a time."""
         if self._cycle_lock.locked():
             return
         async with self._cycle_lock:
             runtimes = self._manager.loaded_runtimes()
-            if not runtimes:
-                return
-            await asyncio.gather(
-                *(self._guarded_ping(runtime) for runtime in runtimes)
-            )
+            for runtime in runtimes:
+                accounts = await self._accounts_for(runtime)
+                for account in accounts:
+                    account_id = str(account.get("id") or "default")
+                    if account.get("status") not in _PINGABLE_STATUSES:
+                        continue
+                    try:
+                        await asyncio.wait_for(
+                            self._ping_one(runtime, account_id),
+                            timeout=self._timeout + 1.0,
+                        )
+                    except asyncio.CancelledError:
+                        raise
+                    except (TimeoutError, Exception):
+                        logger.warning(
+                            "health_ping_failed",
+                            extra={
+                                "extra_fields": {
+                                    "slug": runtime.slug,
+                                    "account": account_id,
+                                }
+                            },
+                            exc_info=True,
+                        )
 
-    async def _guarded_ping(self, runtime: PluginRuntime) -> None:
+    async def _accounts_for(
+        self, runtime: PluginRuntime
+    ) -> list[dict[str, Any]]:
+        if hasattr(self._manager, "list_accounts"):
+            rows = await self._manager.list_accounts(runtime.slug)
+            if rows is not None:
+                return [dict(row) for row in rows]
+        health = await self._read_health(runtime.slug, "default")
+        return [{"id": "default", "status": health.get("status")}]
+
+    async def _read_health(self, slug: str, account_id: str) -> dict[str, Any]:
         try:
-            await self._ping_one(runtime)
-        except asyncio.CancelledError:
-            raise
-        except Exception:
-            logger.warning(
-                "health_ping_failed",
-                extra={"extra_fields": {"slug": runtime.slug}},
-                exc_info=True,
+            return await self._manager.read_health(slug, account_id=account_id)
+        except TypeError:
+            return await self._manager.read_health(slug)
+
+    async def _apply_health(
+        self,
+        slug: str,
+        *,
+        status: Status | str,
+        fail_count: int,
+        transient_error_count: int,
+        last_ping_at: str | None,
+        last_error: str | None,
+        account_id: str,
+    ) -> None:
+        try:
+            await self._manager.apply_health(
+                slug,
+                status=status,
+                fail_count=fail_count,
+                transient_error_count=transient_error_count,
+                last_ping_at=last_ping_at,
+                last_error=last_error,
+                account_id=account_id,
+            )
+        except TypeError:
+            await self._manager.apply_health(
+                slug,
+                status=status,
+                fail_count=fail_count,
+                transient_error_count=transient_error_count,
+                last_ping_at=last_ping_at,
+                last_error=last_error,
             )
 
-    async def _ping_one(self, runtime: PluginRuntime) -> None:
-        if not await self._eligible(runtime):
+    async def check_account(self, slug: str, account_id: str) -> None:
+        """On-demand health check for one account."""
+        runtime = self._manager.runtime_for(slug)
+        if runtime is None or runtime.instance is None:
+            await self._manager.ensure_loaded(slug)
+            runtime = self._manager.runtime_for(slug)
+        if runtime is None or runtime.instance is None:
             return
+        await self._ping_one(runtime, account_id)
 
+    async def _ping_one(self, runtime: PluginRuntime, account_id: str) -> None:
+        if not await self._eligible(runtime, account_id):
+            return
         try:
-            result = await self._host.call(runtime, "ping", timeout=self._timeout)
+            with account_context(account_id):
+                result = await self._host.call(
+                    runtime, "ping", timeout=self._timeout
+                )
         except asyncio.CancelledError:
             raise
         except PluginCallError as exc:
-            await self._record_transient(runtime, exc.safe_message)
+            await self._record_transient(runtime, account_id, exc.safe_message)
             return
         except Exception:
-            await self._record_transient(runtime, _PING_TIMEOUT_MESSAGE)
+            await self._record_transient(runtime, account_id, _PING_TIMEOUT_MESSAGE)
             return
 
         if result is Status.CONNECTED:
-            await self._record_connected(runtime)
+            await self._record_connected(runtime, account_id)
         elif result is Status.AUTH_EXPIRED:
-            await self._refresh_expired(runtime)
+            await self._refresh_expired(runtime, account_id)
         elif result is Status.NOT_CONNECTED:
             await self._record_hard(
                 runtime,
+                account_id,
                 "Plugin health check reported not connected.",
                 cause=None,
             )
         elif result is Status.ERROR:
             await self._record_transient(
-                runtime, "Plugin health check reported an error."
+                runtime, account_id, "Plugin health check reported an error."
             )
         else:
             await self._record_transient(
-                runtime, "Plugin health check returned an unexpected status."
+                runtime,
+                account_id,
+                "Plugin health check returned an unexpected status.",
             )
 
-    async def _eligible(self, runtime: PluginRuntime) -> bool:
+    async def _eligible(self, runtime: PluginRuntime, account_id: str) -> bool:
         if runtime.load_state != LoadState.LOADED or runtime.instance is None:
             return False
         if self._manager.runtime_for(runtime.slug) is not runtime:
             return False
-        health = await self._manager.read_health(runtime.slug)
+        health = await self._read_health(runtime.slug, account_id)
         return health.get("status") in _PINGABLE_STATUSES
 
-    # --- state machine application -------------------------------------
-
-    async def _current_health(self, runtime: PluginRuntime) -> dict[str, Any] | None:
-        """Return health when ``runtime`` is still current and pingable.
-
-        Callers must hold ``runtime.lock`` so no lifecycle operation can change
-        the runtime or connected state between this check and the write.
-        """
+    async def _current_health(
+        self, runtime: PluginRuntime, account_id: str
+    ) -> dict[str, Any] | None:
         if runtime.load_state != LoadState.LOADED or runtime.instance is None:
             return None
         if self._manager.runtime_for(runtime.slug) is not runtime:
             return None
-        health = await self._manager.read_health(runtime.slug)
+        health = await self._read_health(runtime.slug, account_id)
         if health.get("status") not in _PINGABLE_STATUSES:
             return None
         return health
 
-    async def _record_connected(self, runtime: PluginRuntime) -> None:
+    async def _record_connected(self, runtime: PluginRuntime, account_id: str) -> None:
         async with runtime.lock:
-            health = await self._current_health(runtime)
+            health = await self._current_health(runtime, account_id)
             if health is None:
                 return
-            await self._apply_connected(runtime, health, _utc_now())
+            await self._apply_connected(runtime, account_id, health, _utc_now())
 
-    async def _record_transient(self, runtime: PluginRuntime, message: str) -> None:
+    async def _record_transient(
+        self, runtime: PluginRuntime, account_id: str, message: str
+    ) -> None:
         async with runtime.lock:
-            health = await self._current_health(runtime)
+            health = await self._current_health(runtime, account_id)
             if health is None:
                 return
-            await self._apply_transient(runtime, health, message, _utc_now())
+            await self._apply_transient(runtime, account_id, health, message, _utc_now())
 
     async def _record_hard(
         self,
         runtime: PluginRuntime,
+        account_id: str,
         message: str,
         *,
         cause: Status | None,
     ) -> None:
         async with runtime.lock:
-            health = await self._current_health(runtime)
+            health = await self._current_health(runtime, account_id)
             if health is None:
                 return
-            await self._apply_hard(runtime, health, message, cause, _utc_now())
+            await self._apply_hard(
+                runtime, account_id, health, message, cause, _utc_now()
+            )
 
-    async def _refresh_expired(self, runtime: PluginRuntime) -> None:
+    async def _refresh_expired(self, runtime: PluginRuntime, account_id: str) -> None:
         async with runtime.lock:
-            health = await self._current_health(runtime)
+            health = await self._current_health(runtime, account_id)
             if health is None:
                 return
-            # A refresh rotates the stored tokens. Retain the pre-rotation values
-            # first so a plugin that cached them in memory cannot re-expose an
-            # old (still usable) token through a later log or description.
             await self._manager.retain_current_secrets(runtime.slug)
-            try:
-                result = await self._host.call(
-                    runtime, "refresh", timeout=self._timeout
-                )
-            except asyncio.CancelledError:
-                raise
-            except PluginCallError as exc:
-                # Retain whatever the rotation produced before scoring the result.
-                await self._manager.retain_current_secrets(runtime.slug)
-                await self._apply_hard(
-                    runtime, health, exc.safe_message, Status.AUTH_EXPIRED, _utc_now()
-                )
-                return
-            except Exception:
-                await self._manager.retain_current_secrets(runtime.slug)
-                await self._apply_hard(
-                    runtime,
-                    health,
-                    "Plugin authentication could not be refreshed.",
-                    Status.AUTH_EXPIRED,
-                    _utc_now(),
-                )
-                return
-
-            # Retain the freshly issued tokens too: a later failed wipe snapshot
-            # must not lose the redaction history for them either.
+            with account_context(account_id):
+                try:
+                    result = await self._host.call(
+                        runtime, "refresh", timeout=self._timeout
+                    )
+                except asyncio.CancelledError:
+                    raise
+                except PluginCallError as exc:
+                    await self._manager.retain_current_secrets(runtime.slug)
+                    await self._apply_hard(
+                        runtime,
+                        account_id,
+                        health,
+                        exc.safe_message,
+                        Status.AUTH_EXPIRED,
+                        _utc_now(),
+                    )
+                    return
+                except Exception:
+                    await self._manager.retain_current_secrets(runtime.slug)
+                    await self._apply_hard(
+                        runtime,
+                        account_id,
+                        health,
+                        "Plugin authentication could not be refreshed.",
+                        Status.AUTH_EXPIRED,
+                        _utc_now(),
+                    )
+                    return
             await self._manager.retain_current_secrets(runtime.slug)
             if result is Status.CONNECTED:
-                await self._apply_connected(runtime, health, _utc_now())
+                await self._apply_connected(runtime, account_id, health, _utc_now())
                 return
             await self._apply_hard(
                 runtime,
+                account_id,
                 health,
                 "Plugin authentication could not be refreshed.",
                 Status.AUTH_EXPIRED,
                 _utc_now(),
             )
 
-    # The ``_apply_*`` helpers assume the caller holds ``runtime.lock`` and has
-    # already re-validated the runtime generation and pingable status.
     async def _apply_connected(
-        self, runtime: PluginRuntime, health: dict[str, Any], now: str
+        self, runtime: PluginRuntime, account_id: str, health: dict[str, Any], now: str
     ) -> None:
-        previous = str(health.get("status") or Status.NOT_CONNECTED.value)
-        await self._manager.apply_health(
+        del health
+        previous = str(
+            (await self._read_health(runtime.slug, account_id)).get(
+                "status"
+            )
+            or Status.NOT_CONNECTED.value
+        )
+        await self._apply_health(
             runtime.slug,
             status=Status.CONNECTED,
             fail_count=0,
             transient_error_count=0,
             last_ping_at=now,
             last_error=None,
+            account_id=account_id,
         )
-        await self._log_transition(runtime.slug, previous, Status.CONNECTED.value)
+        await self._log_transition(runtime.slug, account_id, previous, Status.CONNECTED.value)
 
     async def _apply_transient(
         self,
         runtime: PluginRuntime,
+        account_id: str,
         health: dict[str, Any],
         message: str,
         now: str,
     ) -> None:
         status = str(health.get("status") or Status.CONNECTED.value)
-        await self._manager.apply_health(
+        await self._apply_health(
             runtime.slug,
             status=status,
             fail_count=_as_int(health.get("fail_count")),
             transient_error_count=_as_int(health.get("transient_error_count")) + 1,
             last_ping_at=now,
             last_error=message,
+            account_id=account_id,
         )
 
     async def _apply_hard(
         self,
         runtime: PluginRuntime,
+        account_id: str,
         health: dict[str, Any],
         message: str,
         cause: Status | None,
@@ -333,19 +386,21 @@ class HealthScheduler:
                 if cause is Status.AUTH_EXPIRED
                 else Status.NOT_CONNECTED.value
             )
-        await self._manager.apply_health(
+        await self._apply_health(
             runtime.slug,
             status=status,
             fail_count=fail_count,
             transient_error_count=_as_int(health.get("transient_error_count")),
             last_ping_at=now,
             last_error=message,
+            account_id=account_id,
         )
         logger.warning(
             "plugin_health_hard_failure",
             extra={
                 "extra_fields": {
                     "slug": runtime.slug,
+                    "account": account_id,
                     "fail_count": fail_count,
                     "threshold": self._threshold,
                     "status": status,
@@ -354,9 +409,11 @@ class HealthScheduler:
             },
         )
         await self._manager.log_health(runtime.slug, message, level="error")
-        await self._log_transition(runtime.slug, previous, status)
+        await self._log_transition(runtime.slug, account_id, previous, status)
 
-    async def _log_transition(self, slug: str, previous: str, current: str) -> None:
+    async def _log_transition(
+        self, slug: str, account_id: str, previous: str, current: str
+    ) -> None:
         if previous == current:
             return
         logger.info(
@@ -364,18 +421,18 @@ class HealthScheduler:
             extra={
                 "extra_fields": {
                     "slug": slug,
+                    "account": account_id,
                     "from": previous,
                     "to": current,
                 }
             },
         )
-        # Persist the transition in the plugin's own bounded log too. The
-        # helper is best-effort and never masks a health result.
-        await self._manager.log_health(
-            slug,
-            f"Health status changed from {previous} to {current}.",
-            level="info",
+        text = (
+            f"Health status changed from {previous} to {current}."
+            if account_id == "default"
+            else f"Account '{account_id}' health status changed from {previous} to {current}."
         )
+        await self._manager.log_health(slug, text, level="info")
 
 
 __all__ = ["HealthScheduler"]

@@ -20,7 +20,7 @@ from starlette.applications import Starlette
 
 from custom_mcp.health import HealthScheduler
 from custom_mcp.plugins.manager import PluginManager
-from custom_mcp.storage.redis_client import AsyncRedis
+from custom_mcp.storage.state import AsyncStateStore
 from mcp_plugin_sdk import Status
 from tests.helpers import build_plugin_zip
 
@@ -333,8 +333,8 @@ async def _install(app: Starlette, slug: str, source: str) -> None:
     assert record.load_state == "loaded"
 
 
-async def _meta(redis_async: AsyncRedis, slug: str) -> dict[str, Any]:
-    raw = await redis_async.get(_META.format(slug=slug))
+async def _meta(state_async: AsyncStateStore, slug: str) -> dict[str, Any]:
+    raw = await state_async.get(_META.format(slug=slug))
     return json.loads(raw or "{}")
 
 
@@ -369,7 +369,7 @@ async def _wait_thread_event(
 
 
 async def test_connected_ping_resets_counts_and_clears_error(
-    running_app: Starlette, redis_async: AsyncRedis
+    running_app: Starlette, state_async: AsyncStateStore
 ) -> None:
     await _install(running_app, "healthy", _CONNECTED_SOURCE)
     manager: PluginManager = running_app.state.plugin_manager
@@ -385,7 +385,7 @@ async def test_connected_ping_resets_counts_and_clears_error(
     scheduler = _scheduler(running_app)
     await scheduler.run_cycle()
 
-    meta = await _meta(redis_async, "healthy")
+    meta = await _meta(state_async, "healthy")
     assert meta["status"] == "connected"
     assert meta["fail_count"] == 0
     assert meta["transient_error_count"] == 0
@@ -394,19 +394,19 @@ async def test_connected_ping_resets_counts_and_clears_error(
 
 
 async def test_hard_failure_threshold_disconnects_and_logs(
-    running_app: Starlette, redis_async: AsyncRedis
+    running_app: Starlette, state_async: AsyncStateStore
 ) -> None:
     await _install(running_app, "down", _NOT_CONNECTED_SOURCE)
     manager: PluginManager = running_app.state.plugin_manager
     scheduler = _scheduler(running_app, threshold=2)
 
     await scheduler.run_cycle()
-    meta = await _meta(redis_async, "down")
+    meta = await _meta(state_async, "down")
     assert meta["status"] == "connected"
     assert meta["fail_count"] == 1
 
     await scheduler.run_cycle()
-    meta = await _meta(redis_async, "down")
+    meta = await _meta(state_async, "down")
     assert meta["status"] == "not_connected"
     assert meta["fail_count"] == 2
     assert meta["last_error"] == "Plugin health check reported not connected."
@@ -419,11 +419,11 @@ async def test_hard_failure_threshold_disconnects_and_logs(
     # A disconnected plugin is no longer pinged.
     await scheduler.run_cycle()
     assert _module("down").PING_CALLS == ["ping", "ping"]
-    assert (await _meta(redis_async, "down"))["fail_count"] == 2
+    assert (await _meta(state_async, "down"))["fail_count"] == 2
 
 
 async def test_transient_failures_never_disconnect(
-    running_app: Starlette, redis_async: AsyncRedis
+    running_app: Starlette, state_async: AsyncStateStore
 ) -> None:
     await _install(running_app, "flaky", _RAISING_SOURCE)
     scheduler = _scheduler(running_app, threshold=1)
@@ -431,7 +431,7 @@ async def test_transient_failures_never_disconnect(
     for _ in range(3):
         await scheduler.run_cycle()
 
-    meta = await _meta(redis_async, "flaky")
+    meta = await _meta(state_async, "flaky")
     assert meta["status"] == "connected"
     assert meta["fail_count"] == 0
     assert meta["transient_error_count"] == 3
@@ -440,7 +440,7 @@ async def test_transient_failures_never_disconnect(
 
 
 async def test_auth_expired_refresh_success_resets_health(
-    running_app: Starlette, redis_async: AsyncRedis
+    running_app: Starlette, state_async: AsyncStateStore
 ) -> None:
     await _install(running_app, "expired-ok", _AUTH_EXPIRED_OK_SOURCE)
     manager: PluginManager = running_app.state.plugin_manager
@@ -455,7 +455,7 @@ async def test_auth_expired_refresh_success_resets_health(
 
     await _scheduler(running_app).run_cycle()
 
-    meta = await _meta(redis_async, "expired-ok")
+    meta = await _meta(state_async, "expired-ok")
     assert meta["status"] == "connected"
     assert meta["fail_count"] == 0
     assert meta["transient_error_count"] == 0
@@ -464,14 +464,14 @@ async def test_auth_expired_refresh_success_resets_health(
 
 
 async def test_auth_expired_refresh_failure_sets_auth_expired(
-    running_app: Starlette, redis_async: AsyncRedis
+    running_app: Starlette, state_async: AsyncStateStore
 ) -> None:
     await _install(running_app, "expired-bad", _AUTH_EXPIRED_FAIL_SOURCE)
     scheduler = _scheduler(running_app, threshold=1)
 
     await scheduler.run_cycle()
 
-    meta = await _meta(redis_async, "expired-bad")
+    meta = await _meta(state_async, "expired-bad")
     assert meta["status"] == "auth_expired"
     assert meta["fail_count"] == 1
     assert meta["last_error"] == "Plugin authentication could not be refreshed."
@@ -482,7 +482,7 @@ async def test_auth_expired_refresh_failure_sets_auth_expired(
 
 
 async def test_only_pingable_statuses_are_pinged(
-    running_app: Starlette, redis_async: AsyncRedis
+    running_app: Starlette, state_async: AsyncStateStore
 ) -> None:
     manager: PluginManager = running_app.state.plugin_manager
     statuses = {
@@ -505,14 +505,14 @@ async def test_only_pingable_statuses_are_pinged(
 
     for slug in statuses:
         assert _module(slug).PING_CALLS == []
-        assert (await _meta(redis_async, slug))["last_ping_at"] is None
+        assert (await _meta(state_async, slug))["last_ping_at"] is None
 
 
 # --- concurrency ------------------------------------------------------------
 
 
 async def test_hung_plugin_does_not_block_another(
-    running_app: Starlette, redis_async: AsyncRedis
+    running_app: Starlette, state_async: AsyncStateStore
 ) -> None:
     await _install(running_app, "slow", _SLOW_SOURCE)
     await _install(running_app, "fast", _CONNECTED_SOURCE)
@@ -537,7 +537,7 @@ async def test_hung_plugin_does_not_block_another(
 
 
 async def test_no_overlapping_cycles(
-    running_app: Starlette, redis_async: AsyncRedis
+    running_app: Starlette, state_async: AsyncStateStore
 ) -> None:
     await _install(running_app, "slow", _SLOW_SOURCE)
     scheduler = _scheduler(running_app)
@@ -559,7 +559,7 @@ async def test_no_overlapping_cycles(
 
 
 async def test_ping_deadline_includes_waiting_for_capacity(
-    running_app: Starlette, redis_async: AsyncRedis
+    running_app: Starlette, state_async: AsyncStateStore
 ) -> None:
     """A ping queued behind occupied plugin slots times out at the configured
     deadline (recorded as a transient) instead of stalling the whole cycle."""
@@ -567,6 +567,7 @@ async def test_ping_deadline_includes_waiting_for_capacity(
     await _install(running_app, "healthy", _CONNECTED_SOURCE)
     manager: PluginManager = running_app.state.plugin_manager
     host = running_app.state.plugin_host
+    host._max_tool_calls = 16
     runtime = manager.runtime_for("busy")
     assert runtime is not None
     busy = _module("busy")
@@ -606,13 +607,14 @@ async def test_ping_deadline_includes_waiting_for_capacity(
 
 
 async def test_refresh_capacity_wait_releases_lifecycle_lock(
-    running_app: Starlette, redis_async: AsyncRedis
+    running_app: Starlette, state_async: AsyncStateStore
 ) -> None:
     """A refresh queued behind occupied slots times out and persists a hard
     failure instead of holding the lifecycle lock for the whole occupancy."""
     await _install(running_app, "expiring", _OCCUPIED_SOURCE)
     manager: PluginManager = running_app.state.plugin_manager
     host = running_app.state.plugin_host
+    host._max_tool_calls = 16
     runtime = manager.runtime_for("expiring")
     assert runtime is not None
     busy = _module("expiring")
@@ -669,7 +671,7 @@ async def test_refresh_capacity_wait_releases_lifecycle_lock(
 
 
 async def test_disconnect_during_ping_is_not_undone(
-    running_app: Starlette, redis_async: AsyncRedis
+    running_app: Starlette, state_async: AsyncStateStore
 ) -> None:
     await _install(running_app, "slow", _SLOW_SOURCE)
     manager: PluginManager = running_app.state.plugin_manager
@@ -680,12 +682,12 @@ async def test_disconnect_during_ping_is_not_undone(
     try:
         await _wait_thread_event(slow.STARTED)
         await manager.disconnect("slow")
-        assert (await _meta(redis_async, "slow"))["status"] == "not_connected"
+        assert (await _meta(state_async, "slow"))["status"] == "not_connected"
     finally:
         slow.RELEASE.set()
     await asyncio.wait_for(task, timeout=3)
 
-    meta = await _meta(redis_async, "slow")
+    meta = await _meta(state_async, "slow")
     assert meta["status"] == "not_connected"
     assert meta["fail_count"] == 0
     assert meta["transient_error_count"] == 0
@@ -694,7 +696,7 @@ async def test_disconnect_during_ping_is_not_undone(
 
 
 async def test_replacement_during_ping_is_not_undone(
-    running_app: Starlette, redis_async: AsyncRedis
+    running_app: Starlette, state_async: AsyncStateStore
 ) -> None:
     await _install(running_app, "slow", _SLOW_NOT_CONNECTED_SOURCE)
     manager: PluginManager = running_app.state.plugin_manager
@@ -721,7 +723,7 @@ async def test_replacement_during_ping_is_not_undone(
         old_module.RELEASE.set()
     await asyncio.wait_for(task, timeout=3)
 
-    meta = await _meta(redis_async, "slow")
+    meta = await _meta(state_async, "slow")
     # The old generation's NOT_CONNECTED observation is discarded: the new
     # runtime is connected and the seeded fail count is untouched.
     assert meta["status"] == "connected"

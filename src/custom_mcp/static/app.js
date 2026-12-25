@@ -26,7 +26,12 @@
   var lastDetail = null;
   var currentSlug = null;
   var connectSlug = null;
+  var connectAccountId = "default";
+  var connectRequestedAccount = null;
   var connectDialogToken = null;
+  var accountEditSlug = null;
+  var accountEditId = null;
+  var accountDialogToken = null;
   var toastTimer = null;
   var renderTokens = {};
   var lastPlugins = [];
@@ -537,6 +542,197 @@
     }
   }
 
+  function renderAccounts(accounts) {
+    var container = byId("detail-accounts");
+    if (!container) {
+      return;
+    }
+    clear(container);
+    var list = Array.isArray(accounts) ? accounts : [];
+    if (list.length === 0) {
+      append(container, el("p", { class: "muted", text: "No accounts." }));
+      return;
+    }
+    for (var i = 0; i < list.length; i += 1) {
+      (function (account) {
+        var id = String(account.id || account.account_id || "default");
+        var keys = Array.isArray(account.secret_names)
+          ? account.secret_names
+          : [];
+        var note = account.note ? " — " + account.note : "";
+        var actions = [];
+        actions.push(
+          el("button", {
+            type: "button",
+            class: "secondary",
+            text: "Edit",
+            on: { click: function () { openAccountDialog(account); } },
+          })
+        );
+        actions.push(
+          el("button", {
+            type: "button",
+            text: "Connect",
+            on: {
+              click: function () {
+                connectRequestedAccount = id;
+                openConnectDialog();
+              },
+            },
+          })
+        );
+        actions.push(
+          el("button", {
+            type: "button",
+            class: "secondary",
+            text: "Disconnect",
+            on: { click: function () { doAccountDisconnect(id); } },
+          })
+        );
+        if (id !== "default") {
+          actions.push(
+            el("button", {
+              type: "button",
+              class: "danger",
+              text: "Delete",
+              on: { click: function () { doAccountDelete(id); } },
+            })
+          );
+        }
+        append(
+          container,
+          el("div", { class: "account-row" }, [
+            el("div", {}, [
+              el("strong", { text: account.label || id }),
+              el("span", { class: "muted", text: " (" + id + ")" + note }),
+              el("div", { class: "muted", text: "Status: " + statusLabel(account.status) }),
+              el(
+                "div",
+                {
+                  class: "muted",
+                  text:
+                    "Credential keys: " +
+                    (keys.length ? keys.join(", ") : "none"),
+                }
+              ),
+            ]),
+            el("div", { class: "action-row" }, actions),
+          ])
+        );
+      })(list[i]);
+    }
+  }
+
+  function openAccountDialog(account) {
+    if (!currentSlug || !lastDetail || lastDetail.slug !== currentSlug) {
+      return;
+    }
+    accountEditSlug = currentSlug;
+    accountEditId = account && account.id ? String(account.id) : null;
+    byId("account-dialog-title").textContent = accountEditId
+      ? "Edit account"
+      : "Add account";
+    byId("account-id").value = accountEditId || "";
+    byId("account-id").disabled = accountEditId !== null;
+    byId("account-label").value =
+      account && account.label ? String(account.label) : "";
+    byId("account-note").value = account && account.note ? String(account.note) : "";
+    byId("account-form-error").textContent = "";
+    byId("account-form-error").hidden = true;
+    accountDialogToken = nextToken("accountDialog");
+    showDialog("account-dialog");
+  }
+
+  async function submitAccountForm(event) {
+    event.preventDefault();
+    var slug = accountEditSlug;
+    var token = accountDialogToken;
+    if (!slug || routeSlug() !== slug || !tokenIsCurrent("accountDialog", token)) {
+      return;
+    }
+    var errorNode = byId("account-form-error");
+    errorNode.hidden = true;
+    var payload = {
+      label: byId("account-label").value,
+      note: byId("account-note").value,
+    };
+    try {
+      if (accountEditId) {
+        await apiFetch(
+          "/api/plugins/" + encodeURIComponent(slug) + "/accounts/" +
+            encodeURIComponent(accountEditId),
+          {
+            method: "PATCH",
+            headers: { "Content-Type": "application/json" },
+            body: JSON.stringify(payload),
+          }
+        );
+      } else {
+        payload.id = byId("account-id").value;
+        await apiFetch(
+          "/api/plugins/" + encodeURIComponent(slug) + "/accounts",
+          {
+            method: "POST",
+            headers: { "Content-Type": "application/json" },
+            body: JSON.stringify(payload),
+          }
+        );
+      }
+      if (tokenIsCurrent("accountDialog", token)) {
+        closeDialog("account-dialog");
+      }
+      await refreshDetail(slug);
+      await loadSummaries();
+      showToast("Account saved.");
+    } catch (err) {
+      if (tokenIsCurrent("accountDialog", token)) {
+        errorNode.textContent = err.message || "Could not save account.";
+        errorNode.hidden = false;
+      }
+    }
+  }
+
+  async function doAccountDisconnect(accountId) {
+    var slug = currentSlug;
+    if (!slug || routeSlug() !== slug) {
+      return;
+    }
+    try {
+      await apiFetch(
+        "/api/plugins/" + encodeURIComponent(slug) + "/accounts/" +
+          encodeURIComponent(accountId) + "/disconnect",
+        { method: "POST" }
+      );
+      await refreshDetail(slug);
+      await loadSummaries();
+      showToast("Disconnected account " + accountId + ".");
+    } catch (err) {
+      reportActionError(err);
+    }
+  }
+
+  async function doAccountDelete(accountId) {
+    var slug = currentSlug;
+    if (!slug || routeSlug() !== slug) {
+      return;
+    }
+    if (!window.confirm("Delete account " + accountId + " and all of its credentials and data?")) {
+      return;
+    }
+    try {
+      await apiFetch(
+        "/api/plugins/" + encodeURIComponent(slug) + "/accounts/" +
+          encodeURIComponent(accountId),
+        { method: "DELETE" }
+      );
+      await refreshDetail(slug);
+      await loadSummaries();
+      showToast("Deleted account " + accountId + ".");
+    } catch (err) {
+      reportActionError(err);
+    }
+  }
+
   function renderDetail(detail) {
     lastDetail = detail;
     currentSlug = detail.slug || currentSlug;
@@ -571,6 +767,7 @@
       signIn.disabled = !supportsOauth;
     }
     renderTools(detail.tools);
+    renderAccounts(detail.accounts);
     renderStringList(
       "detail-secrets",
       detail.secret_names,
@@ -974,6 +1171,10 @@
     if (!currentSlug || !lastDetail || lastDetail.slug !== currentSlug) {
       return;
     }
+    var accountId = connectRequestedAccount || "default";
+    connectRequestedAccount = null;
+    connectAccountId =
+      typeof accountId === "string" && accountId ? accountId : "default";
     var modes = Array.isArray(lastDetail.auth_methods)
       ? lastDetail.auth_methods
       : [];
@@ -993,9 +1194,17 @@
     }
     var connectInfo = byId("connect-info");
     if (connectInfo) {
-      var secretNames = Array.isArray(lastDetail.secret_names)
-        ? lastDetail.secret_names
-        : [];
+      var selectedAccount = null;
+      var accountsList = Array.isArray(lastDetail.accounts) ? lastDetail.accounts : [];
+      for (var a = 0; a < accountsList.length; a += 1) {
+        if (String(accountsList[a].id || accountsList[a].account_id) === connectAccountId) {
+          selectedAccount = accountsList[a];
+          break;
+        }
+      }
+      var secretNames = selectedAccount && Array.isArray(selectedAccount.secret_names)
+        ? selectedAccount.secret_names
+        : (Array.isArray(lastDetail.secret_names) ? lastDetail.secret_names : []);
       if (secretNames.indexOf("core.oauth_client_id") !== -1) {
         connectInfo.textContent =
           "OAuth client credentials are already stored. Leave both fields blank to reuse them; connecting opens the provider sign-in page.";
@@ -1057,7 +1266,11 @@
       }
     }
     try {
-      var result = await apiFetch("/api/plugins/" + encodeURIComponent(slug) + "/connect", {
+      var connectPath = connectAccountId && connectAccountId !== "default"
+        ? "/api/plugins/" + encodeURIComponent(slug) + "/accounts/" +
+          encodeURIComponent(connectAccountId) + "/connect"
+        : "/api/plugins/" + encodeURIComponent(slug) + "/connect";
+      var result = await apiFetch(connectPath, {
         method: "POST",
         headers: { "Content-Type": "application/json" },
         body: JSON.stringify({ mode: mode, credentials: credentials }),
@@ -1467,7 +1680,13 @@
     });
     byId("detail-refresh-logs").addEventListener("click", refreshLogs);
     byId("detail-multiplex").addEventListener("change", doToggleMultiplex);
-    byId("detail-connect").addEventListener("click", openConnectDialog);
+    byId("detail-connect").addEventListener("click", function () {
+      connectRequestedAccount = "default";
+      openConnectDialog();
+    });
+    byId("detail-add-account").addEventListener("click", function () {
+      openAccountDialog(null);
+    });
     byId("detail-sign-in").addEventListener("click", doSignIn);
     byId("detail-disconnect").addEventListener("click", doDisconnect);
     byId("detail-reload").addEventListener("click", doReload);
@@ -1476,6 +1695,11 @@
     byId("connect-cancel").addEventListener("click", function () {
       closeDialog("connect-dialog");
     });
+    byId("account-cancel").addEventListener("click", function () {
+      closeDialog("account-dialog");
+    });
+    byId("account-form").addEventListener("submit", submitAccountForm);
+    closeOnBackdrop("account-dialog");
     byId("connect-mode").addEventListener("change", updateConnectFields);
     byId("connect-form").addEventListener("submit", submitConnect);
 

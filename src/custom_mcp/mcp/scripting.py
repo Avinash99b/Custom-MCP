@@ -28,6 +28,7 @@ import quickjs
 
 from custom_mcp.logging import get_logger
 from custom_mcp.mcp.results import ResultError, ResultStore
+from custom_mcp.plugins.host import script_call_scope
 
 logger = get_logger("mcp.scripting")
 
@@ -495,6 +496,7 @@ class ScriptEngine:
         dispatch: Dispatch,
         results: ResultStore | None,
         limits: ScriptLimits | None = None,
+        before_run: Callable[[], Awaitable[bool]] | None = None,
     ) -> None:
         self._dispatch = dispatch
         self._results = results
@@ -506,6 +508,8 @@ class ScriptEngine:
         if self.limits.memory_mb < 1 or self.limits.max_calls < 1:
             raise ValueError("script resource limits must be positive")
         self._sem = asyncio.Semaphore(self.limits.max_concurrent)
+        self._call_sem = asyncio.Semaphore(2)
+        self._before_run = before_run
 
     async def handle_batch(
         self, batch: list[Any], state: _RunState
@@ -553,7 +557,9 @@ class ScriptEngine:
                         },
                     }
                 try:
-                    value = await self._dispatch(name, args)
+                    async with self._call_sem:
+                        with script_call_scope():
+                            value = await self._dispatch(name, args)
                 except DispatchError as exc:
                     state.completed.append({"name": name, "ok": False})
                     return {
@@ -649,7 +655,8 @@ class ScriptEngine:
                 },
             }
 
-        return list(await asyncio.gather(*(_one(item) for item in batch)))
+        with script_call_scope():
+            return list(await asyncio.gather(*(_one(item) for item in batch)))
 
     async def run(self, script: str) -> ScriptOutcome:
         """Run ``script`` and return its value, logs and call count."""
@@ -657,6 +664,11 @@ class ScriptEngine:
             raise ScriptFailure(
                 "script_busy",
                 f"Too many scripts are already running (limit {self.limits.max_concurrent}).",
+            )
+        if self._before_run is not None and not await self._before_run():
+            raise ScriptFailure(
+                "script_busy",
+                "Server memory is above the soft limit; try again later.",
             )
         await self._sem.acquire()
         try:

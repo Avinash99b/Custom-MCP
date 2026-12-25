@@ -27,7 +27,7 @@ from custom_mcp.config import Settings
 from custom_mcp.main import create_app
 from custom_mcp.mcp.router import MCPRouter
 from custom_mcp.plugins.host import PluginHost
-from custom_mcp.storage.redis_client import AsyncRedis, SyncRedis
+from custom_mcp.storage.state import AsyncStateStore, StateStore
 from mcp import ClientSession
 from tests.helpers import TEST_BASE_URL, TEST_SECRET, build_hello_zip, build_plugin_zip
 
@@ -237,14 +237,14 @@ async def test_remove_unmounts_the_slug(
 
 
 async def test_lifespan_mounts_a_stored_package_at_startup(
-    settings: Settings, redis_async: AsyncRedis, redis_sync: SyncRedis
+    settings: Settings, state_async: AsyncStateStore, state_sync: StateStore
 ) -> None:
     data_dir = Path(settings.DATA_DIR)
     packages = data_dir / "packages"
     packages.mkdir(parents=True, exist_ok=True)
     (packages / "hello.zip").write_bytes(build_hello_zip())
 
-    app = create_app(settings=settings, redis_async=redis_async, redis_sync=redis_sync)
+    app = create_app(settings=settings, state_async=state_async, state_sync=state_sync)
     async with _running(app):
         assert app.state.mcp_router.is_mounted("hello") is True
         runtime = app.state.plugin_manager.runtime_for("hello")
@@ -256,13 +256,13 @@ async def test_lifespan_mounts_a_stored_package_at_startup(
 
 
 async def test_create_app_accepts_an_injected_router(
-    settings: Settings, redis_async: AsyncRedis, redis_sync: SyncRedis
+    settings: Settings, state_async: AsyncStateStore, state_sync: StateStore
 ) -> None:
     injected = MCPRouter(cast("PluginHost", object()))
     app = create_app(
         settings=settings,
-        redis_async=redis_async,
-        redis_sync=redis_sync,
+        state_async=state_async,
+        state_sync=state_sync,
         mcp_router=injected,
     )
     assert app.state.mcp_router is injected
@@ -394,7 +394,7 @@ async def test_stored_credential_is_redacted_in_mcp_error(
             build_plugin_zip(slug="leaky", plugin_source=_LEAK_SOURCE),
         )
     ).status_code == 201
-    await app.state.redis_async.set(
+    await app.state.state_async.set(
         "plugin:leaky:secret:core.api_key", json.dumps("phase3-dummy-api-credential")
     )
 
@@ -683,7 +683,7 @@ async def test_inflight_old_write_is_preserved_by_upgrade_migration(
             build_plugin_zip(slug="mig", plugin_source=_MIGRATION_V1),
         )
     ).status_code == 201
-    await app.state.redis_async.set("plugin:mig:data:counter", "0")
+    await app.state.state_async.set("plugin:mig:data:counter", "0")
     module = sys.modules["mcp_plugin_mig.plugin"]
 
     async with _wire_session(app, "mig", headers=AUTH) as session:
@@ -700,7 +700,7 @@ async def test_inflight_old_write_is_preserved_by_upgrade_migration(
     assert result.structuredContent == {"counter": 1}
     assert (await replace).status_code == 201
     # The migration read the drained write (1) and added 100 -> 101.
-    assert await app.state.redis_async.get("plugin:mig:data:counter") == "101"
+    assert await app.state.state_async.get("plugin:mig:data:counter") == "101"
 
 
 async def test_failed_reload_invalid_package_does_not_serve_old_tools(
@@ -732,7 +732,7 @@ async def test_upstream_error_code_is_redacted_too(
             build_plugin_zip(slug="codeleak", plugin_source=_CODE_LEAK_SOURCE),
         )
     ).status_code == 201
-    await app.state.redis_async.set(
+    await app.state.state_async.set(
         "plugin:codeleak:secret:core.api_key", json.dumps("phase3-code-dummy-api-credential")
     )
 

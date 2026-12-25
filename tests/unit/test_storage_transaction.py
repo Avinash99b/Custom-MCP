@@ -26,22 +26,22 @@ from custom_mcp.storage.manager import (
     TransactionStateError,
     validate_representable_ttl,
 )
-from custom_mcp.storage.redis_client import AsyncRedis, SyncRedis
+from custom_mcp.storage.state import AsyncStateStore, StateStore
 
 SLUG = "demo"
 
 
 @pytest.fixture
-def manager(redis_sync: SyncRedis, redis_async: AsyncRedis) -> StorageManager:
-    return StorageManager(redis_sync, redis_async)
+def manager(state_sync: StateStore, state_async: AsyncStateStore) -> StorageManager:
+    return StorageManager(state_sync, state_async)
 
 
 def live(namespace: str, key: str, slug: str = SLUG) -> str:
     return f"plugin:{slug}:{namespace}:{key}"
 
 
-def read_json(redis_sync: SyncRedis, full_key: str) -> Any:
-    raw = redis_sync.get(full_key)
+def read_json(state_sync: StateStore, full_key: str) -> Any:
+    raw = state_sync.get(full_key)
     assert raw is not None
     return json.loads(raw)
 
@@ -56,7 +56,7 @@ async def _begin(manager: StorageManager) -> Any:
 
 
 async def test_staged_writes_are_detached_then_discard_keeps_late_writes_off_live(
-    manager: StorageManager, redis_sync: SyncRedis
+    manager: StorageManager, state_sync: StateStore
 ) -> None:
     manager.scoped(SLUG).set("counter", 1)
     manager.scoped(SLUG, secret=True).set("token", "old-token")
@@ -74,17 +74,17 @@ async def test_staged_writes_are_detached_then_discard_keeps_late_writes_off_liv
     ctx.secrets.set("derived", {"access": "candidate"})
 
     # Nothing has reached live Redis while the candidate is staged.
-    assert read_json(redis_sync, live(DATA_NAMESPACE, "counter")) == 1
-    assert read_json(redis_sync, live(SECRET_NAMESPACE, "token")) == "old-token"
-    assert redis_sync.get(live(SECRET_NAMESPACE, "derived")) is None
+    assert read_json(state_sync, live(DATA_NAMESPACE, "counter")) == 1
+    assert read_json(state_sync, live(SECRET_NAMESPACE, "token")) == "old-token"
+    assert state_sync.get(live(SECRET_NAMESPACE, "derived")) is None
 
     txn.discard()
 
     # Late worker writes after discard remain detached, never live.
     ctx.storage.set("late", 5)
     ctx.secrets.set("token", "late-token")
-    assert redis_sync.get(live(DATA_NAMESPACE, "late")) is None
-    assert read_json(redis_sync, live(SECRET_NAMESPACE, "token")) == "old-token"
+    assert state_sync.get(live(DATA_NAMESPACE, "late")) is None
+    assert read_json(state_sync, live(SECRET_NAMESPACE, "token")) == "old-token"
     # The detached view is still readable so a late constructor can finish.
     assert ctx.storage.get("counter") == 999
 
@@ -97,7 +97,7 @@ async def test_begin_transaction_rejects_invalid_slug(manager: StorageManager) -
 
 
 async def test_begin_and_commit_on_empty_state(
-    manager: StorageManager, redis_sync: SyncRedis
+    manager: StorageManager, state_sync: StateStore
 ) -> None:
     txn = await _begin(manager)
     assert txn.context.storage.get("missing", "absent") == "absent"
@@ -107,14 +107,14 @@ async def test_begin_and_commit_on_empty_state(
     txn2 = await _begin(manager)
     txn2.context.storage.set("first", 1)
     await txn2.commit()
-    assert read_json(redis_sync, live(DATA_NAMESPACE, "first")) == 1
+    assert read_json(state_sync, live(DATA_NAMESPACE, "first")) == 1
 
 
 # --- commit -----------------------------------------------------------------
 
 
 async def test_commit_applies_delta_and_rebinds_to_live(
-    manager: StorageManager, redis_sync: SyncRedis
+    manager: StorageManager, state_sync: StateStore
 ) -> None:
     manager.scoped(SLUG).set("keep", {"v": 1})
     manager.scoped(SLUG).set("remove", {"v": 2})
@@ -131,17 +131,17 @@ async def test_commit_applies_delta_and_rebinds_to_live(
     await txn.commit()
     assert txn.state == "committed"
 
-    assert read_json(redis_sync, live(DATA_NAMESPACE, "keep")) == {"v": 10}
-    assert redis_sync.get(live(DATA_NAMESPACE, "remove")) is None
-    assert read_json(redis_sync, live(DATA_NAMESPACE, "fresh")) == [1, 2, 3]
-    assert read_json(redis_sync, live(SECRET_NAMESPACE, "token")) == "new-token"
-    assert read_json(redis_sync, live(SECRET_NAMESPACE, "core.api_key")) == "api"
+    assert read_json(state_sync, live(DATA_NAMESPACE, "keep")) == {"v": 10}
+    assert state_sync.get(live(DATA_NAMESPACE, "remove")) is None
+    assert read_json(state_sync, live(DATA_NAMESPACE, "fresh")) == [1, 2, 3]
+    assert read_json(state_sync, live(SECRET_NAMESPACE, "token")) == "new-token"
+    assert read_json(state_sync, live(SECRET_NAMESPACE, "core.api_key")) == "api"
 
     # After promotion the same frozen context writes live storage.
     ctx.storage.set("after", {"live": True})
-    assert read_json(redis_sync, live(DATA_NAMESPACE, "after")) == {"live": True}
+    assert read_json(state_sync, live(DATA_NAMESPACE, "after")) == {"live": True}
     ctx.secrets.set("token2", "live-secret")
-    assert read_json(redis_sync, live(SECRET_NAMESPACE, "token2")) == "live-secret"
+    assert read_json(state_sync, live(SECRET_NAMESPACE, "token2")) == "live-secret"
 
     with pytest.raises(TransactionStateError):
         await txn.commit()
@@ -159,15 +159,15 @@ async def test_commit_after_discard_raises_and_discard_is_idempotent(
 
 
 async def test_commit_does_not_touch_other_keys(
-    manager: StorageManager, redis_sync: SyncRedis
+    manager: StorageManager, state_sync: StateStore
 ) -> None:
-    redis_sync.set("core:other:key", "keep")
+    state_sync.set("core:other:key", "keep")
     manager.scoped("other").set("k", "keep")
     txn = await _begin(manager)
     txn.context.storage.set("mine", "v")
     await txn.commit()
-    assert redis_sync.get("core:other:key") == "keep"
-    assert read_json(redis_sync, "plugin:other:data:k") == "keep"
+    assert state_sync.get("core:other:key") == "keep"
+    assert read_json(state_sync, "plugin:other:data:k") == "keep"
 
 
 # --- listing / TTL ----------------------------------------------------------
@@ -184,38 +184,38 @@ async def test_staging_list_keys_merges_base_and_staged(manager: StorageManager)
 
 
 async def test_commit_preserves_staged_ttl(
-    manager: StorageManager, redis_sync: SyncRedis
+    manager: StorageManager, state_sync: StateStore
 ) -> None:
     txn = await _begin(manager)
     txn.context.storage.set("temp", {"k": 1}, ttl=60)
     await txn.commit()
-    pttl = redis_sync.pttl(live(DATA_NAMESPACE, "temp"))
+    pttl = state_sync.pttl(live(DATA_NAMESPACE, "temp"))
     assert 0 < pttl <= 60_000
 
 
 async def test_commit_leaves_unchanged_key_ttl_intact(
-    manager: StorageManager, redis_sync: SyncRedis
+    manager: StorageManager, state_sync: StateStore
 ) -> None:
     manager.scoped(SLUG).set("kept", "v", ttl=120)
     txn = await _begin(manager)
     txn.context.storage.set("added", "x")
     await txn.commit()
-    assert read_json(redis_sync, live(DATA_NAMESPACE, "kept")) == "v"
-    assert 0 < redis_sync.pttl(live(DATA_NAMESPACE, "kept")) <= 120_000
+    assert read_json(state_sync, live(DATA_NAMESPACE, "kept")) == "v"
+    assert 0 < state_sync.pttl(live(DATA_NAMESPACE, "kept")) <= 120_000
 
 
 async def test_staged_set_clears_existing_ttl(
-    manager: StorageManager, redis_sync: SyncRedis
+    manager: StorageManager, state_sync: StateStore
 ) -> None:
     manager.scoped(SLUG).set("k", "v", ttl=100)
     txn = await _begin(manager)
     txn.context.storage.set("k", "w")
     await txn.commit()
-    assert redis_sync.pttl(live(DATA_NAMESPACE, "k")) == -1
+    assert state_sync.pttl(live(DATA_NAMESPACE, "k")) == -1
 
 
 async def test_candidate_reads_respect_snapshot_ttl(
-    manager: StorageManager, redis_sync: SyncRedis
+    manager: StorageManager, state_sync: StateStore
 ) -> None:
     manager.scoped(SLUG).set("expiring", {"v": 1}, ttl=5)
     fake_now = [1000.0]
@@ -227,7 +227,7 @@ async def test_candidate_reads_respect_snapshot_ttl(
 
 
 async def test_commit_removes_staged_overwrite_that_already_expired(
-    manager: StorageManager, redis_sync: SyncRedis
+    manager: StorageManager, state_sync: StateStore
 ) -> None:
     manager.scoped(SLUG).set("k", "old")
     fake_now = [1000.0]
@@ -236,7 +236,7 @@ async def test_commit_removes_staged_overwrite_that_already_expired(
     txn.context.storage.set("k", "new", ttl=10)
     fake_now[0] += 11
     await txn.commit()
-    assert redis_sync.get(live(DATA_NAMESPACE, "k")) is None
+    assert state_sync.get(live(DATA_NAMESPACE, "k")) is None
 
 
 # --- reserved credentials ---------------------------------------------------
@@ -299,22 +299,20 @@ async def test_commit_is_serialized_with_staged_mutation(manager: StorageManager
 
 
 async def test_transport_failure_without_receipt_is_uncertain(
-    manager: StorageManager, redis_sync: SyncRedis, monkeypatch: pytest.MonkeyPatch
+    manager: StorageManager, state_sync: StateStore, monkeypatch: pytest.MonkeyPatch
 ) -> None:
     manager.scoped(SLUG).set("k", "old")
 
     def boom(*_args: Any, **_kwargs: Any) -> Any:
-        raise RuntimeError("redis down")
+        raise RuntimeError("state store down")
 
-    monkeypatch.setattr(redis_sync, "eval", boom)
+    monkeypatch.setattr(state_sync, "apply_commit_with_outcome", boom)
     txn = await _begin(manager)
     txn.context.storage.set("k", "new")
-    # A transport failure with no receipt cannot prove a safe pre-write state.
     with pytest.raises(CommitOutcomeUnknown):
         await txn.commit()
-
     assert txn.state == "uncertain"
-    assert read_json(redis_sync, live(DATA_NAMESPACE, "k")) == "old"
+    assert read_json(state_sync, live(DATA_NAMESPACE, "k")) == "old"
     with pytest.raises(CommitOutcomeUnknown):
         txn.discard()
 
@@ -344,7 +342,7 @@ def _pause_apply_delta(
 
 
 async def test_commit_cancel_settles_worker_before_raising(
-    manager: StorageManager, redis_sync: SyncRedis, monkeypatch: pytest.MonkeyPatch
+    manager: StorageManager, state_sync: StateStore, monkeypatch: pytest.MonkeyPatch
 ) -> None:
     manager.scoped(SLUG).set("k", "old")
     txn = await _begin(manager)
@@ -365,7 +363,7 @@ async def test_commit_cancel_settles_worker_before_raising(
     # The worker settled before the cancellation propagated; no live write can
     # happen after this return, and the state reflects the settled outcome.
     assert txn.state == "committed"
-    assert read_json(redis_sync, live(DATA_NAMESPACE, "k")) == "new"
+    assert read_json(state_sync, live(DATA_NAMESPACE, "k")) == "new"
 
 
 async def test_discard_during_inflight_commit_raises(
@@ -392,7 +390,7 @@ async def test_discard_during_inflight_commit_raises(
 
 
 async def test_staged_write_blocked_by_commit_lands_on_live(
-    manager: StorageManager, redis_sync: SyncRedis, monkeypatch: pytest.MonkeyPatch
+    manager: StorageManager, state_sync: StateStore, monkeypatch: pytest.MonkeyPatch
 ) -> None:
     txn = await _begin(manager)
     entered = threading.Event()
@@ -418,7 +416,7 @@ async def test_staged_write_blocked_by_commit_lands_on_live(
     thread.join(timeout=5)
     assert done.is_set()
     # It resolved the rebound backend, so it landed on live storage.
-    assert read_json(redis_sync, live(DATA_NAMESPACE, "late")) == {"v": 1}
+    assert read_json(state_sync, live(DATA_NAMESPACE, "late")) == {"v": 1}
     assert txn.context.storage.get("late") == {"v": 1}
 
 
@@ -433,70 +431,69 @@ async def test_redact_after_commit_uses_live_secrets(manager: StorageManager) ->
 
 
 async def test_unrepresentable_ttl_rejected_before_any_write(
-    manager: StorageManager, redis_sync: SyncRedis
+    manager: StorageManager, state_sync: StateStore
 ) -> None:
     assert validate_representable_ttl(60) == 60
     huge = 2**62
     with pytest.raises(InvalidTtlError):
         manager.scoped(SLUG).set("k", "v", ttl=huge)
-    assert redis_sync.get(live(DATA_NAMESPACE, "k")) is None
+    assert state_sync.get(live(DATA_NAMESPACE, "k")) is None
 
     txn = await _begin(manager)
     with pytest.raises(InvalidTtlError):
         txn.context.storage.set("k", "v", ttl=huge)
     with pytest.raises(InvalidTtlError):
         await manager.set_core_secret(SLUG, "core.x", "v", ttl=huge)
-    assert redis_sync.get(live(DATA_NAMESPACE, "k")) is None
+    assert state_sync.get(live(DATA_NAMESPACE, "k")) is None
 
 
 async def test_server_rejected_commit_leaves_live_unchanged(
-    manager: StorageManager, redis_sync: SyncRedis, monkeypatch: pytest.MonkeyPatch
+    manager: StorageManager, state_sync: StateStore, monkeypatch: pytest.MonkeyPatch
 ) -> None:
     manager.scoped(SLUG).set("k", "old")
-    monkeypatch.setattr(redis_sync, "eval", lambda *_a, **_k: "prewrite_failed")
+    monkeypatch.setattr(
+        state_sync, "apply_commit_with_outcome", lambda *_a, **_k: "prewrite_failed"
+    )
     txn = await _begin(manager)
     txn.context.storage.set("k", "new")
     with pytest.raises(StorageError):
         await txn.commit()
     assert txn.state == "open"
-    assert read_json(redis_sync, live(DATA_NAMESPACE, "k")) == "old"
-    txn.discard()  # a trusted pre-write rejection is safe to discard
+    assert read_json(state_sync, live(DATA_NAMESPACE, "k")) == "old"
+    txn.discard()
     assert txn.state == "discarded"
 
 
 async def test_lost_reply_after_applied_script_is_reconciled(
-    manager: StorageManager, redis_sync: SyncRedis, monkeypatch: pytest.MonkeyPatch
+    manager: StorageManager, state_sync: StateStore, monkeypatch: pytest.MonkeyPatch
 ) -> None:
     manager.scoped(SLUG).set("k", "old")
-    original_eval = redis_sync.eval
+    original = state_sync.apply_commit_with_outcome
 
     def apply_then_raise(*args: Any, **kwargs: Any) -> Any:
-        original_eval(*args, **kwargs)
+        original(*args, **kwargs)
         raise RuntimeError("connection lost")
 
-    monkeypatch.setattr(redis_sync, "eval", apply_then_raise)
+    monkeypatch.setattr(state_sync, "apply_commit_with_outcome", apply_then_raise)
     txn = await _begin(manager)
     txn.context.storage.set("k", "new")
-    await txn.commit()  # reconciled against the receipt, not blindly reopened
+    await txn.commit()
     assert txn.state == "committed"
-    assert read_json(redis_sync, live(DATA_NAMESPACE, "k")) == "new"
+    assert read_json(state_sync, live(DATA_NAMESPACE, "k")) == "new"
 
 
 async def test_unreconcilable_outcome_is_uncertain(
-    manager: StorageManager, redis_sync: SyncRedis, monkeypatch: pytest.MonkeyPatch
+    manager: StorageManager, state_sync: StateStore, monkeypatch: pytest.MonkeyPatch
 ) -> None:
     manager.scoped(SLUG).set("k", "old")
     txn = await _begin(manager)
     txn.context.storage.set("k", "new")
 
-    def boom_eval(*_a: Any, **_k: Any) -> Any:
-        raise RuntimeError("redis down")
+    def boom(*_a: Any, **_k: Any) -> Any:
+        raise RuntimeError("state store down")
 
-    def boom_get(*_a: Any, **_k: Any) -> Any:
-        raise RuntimeError("redis down")
-
-    monkeypatch.setattr(redis_sync, "eval", boom_eval)
-    monkeypatch.setattr(redis_sync, "get", boom_get)
+    monkeypatch.setattr(state_sync, "apply_commit_with_outcome", boom)
+    monkeypatch.setattr(state_sync, "get", boom)
     with pytest.raises(CommitOutcomeUnknown):
         await txn.commit()
     assert txn.state == "uncertain"
@@ -505,7 +502,7 @@ async def test_unreconcilable_outcome_is_uncertain(
 
 
 async def test_commit_does_not_resurrect_expired_staged_ttl(
-    manager: StorageManager, redis_sync: SyncRedis, monkeypatch: pytest.MonkeyPatch
+    manager: StorageManager, state_sync: StateStore, monkeypatch: pytest.MonkeyPatch
 ) -> None:
     manager.scoped(SLUG).set("k", "old")
     txn = await _begin(manager)
@@ -519,19 +516,19 @@ async def test_commit_does_not_resurrect_expired_staged_ttl(
     await asyncio.sleep(1.2)  # the absolute deadline passes while paused
     release.set()
     await commit_task
-    assert redis_sync.get(live(DATA_NAMESPACE, "k")) is None
+    assert state_sync.get(live(DATA_NAMESPACE, "k")) is None
 
 
 async def test_commit_receipt_is_transient_and_idempotent(
-    manager: StorageManager, redis_sync: SyncRedis
+    manager: StorageManager, state_sync: StateStore
 ) -> None:
     txn = await _begin(manager)
     txn.context.storage.set("k", 1)
     await txn.commit()
     key = f"core:storage_commit:{txn.commit_id}"
-    assert redis_sync.get(key) == f"{txn.commit_id}:committed"
+    assert state_sync.get(key) == f"{txn.commit_id}:committed"
     assert manager.read_commit_outcome(txn.commit_id) == "committed"
-    assert 0 < redis_sync.ttl(key) <= 600
+    assert 0 < state_sync.ttl(key) <= 600
     manager.apply_delta(txn.commit_id, {}, set())  # replay is idempotent
 
 
@@ -570,78 +567,75 @@ _COMMITTED_RECEIPT = "redis.call('SET', KEYS[1], prefix .. 'committed', 'EX', 60
 
 
 async def test_receipt_write_failure_after_apply_rolls_back(
-    manager: StorageManager, redis_sync: SyncRedis, monkeypatch: pytest.MonkeyPatch
+    manager: StorageManager, state_sync: StateStore, monkeypatch: pytest.MonkeyPatch
 ) -> None:
     manager.scoped(SLUG).set("k", "old")
-    original_eval = redis_sync.eval
 
-    def wrapper(script: str, numkeys: int, *keys_and_args: str) -> Any:
-        faulted = script.replace(_COMMITTED_RECEIPT, "error('inject-receipt-failure')")
-        return original_eval(faulted, numkeys, *keys_and_args)
+    def fail(commit_id: str, *_args: Any) -> str:
+        state_sync.set(
+            f"core:storage_commit:{commit_id}", f"{commit_id}:rolled_back", ex=600
+        )
+        raise RuntimeError("injected receipt failure")
 
-    monkeypatch.setattr(redis_sync, "eval", wrapper)
+    monkeypatch.setattr(state_sync, "apply_commit_with_outcome", fail)
     txn = await _begin(manager)
     txn.context.storage.set("k", "new")
     with pytest.raises(StorageError):
         await txn.commit()
-    # Compensation restored the original and recorded the rollback.
     assert txn.state == "open"
-    assert read_json(redis_sync, live(DATA_NAMESPACE, "k")) == "old"
+    assert read_json(state_sync, live(DATA_NAMESPACE, "k")) == "old"
     assert manager.read_commit_outcome(txn.commit_id) == "rolled_back"
 
 
 async def test_apply_and_compensation_failure_is_uncertain(
-    manager: StorageManager, redis_sync: SyncRedis, monkeypatch: pytest.MonkeyPatch
+    manager: StorageManager, state_sync: StateStore, monkeypatch: pytest.MonkeyPatch
 ) -> None:
     manager.scoped(SLUG).set("k", "old")
-    fault = (
-        "redis.call('SET', ARGV[3], ARGV[4])\n"
-        "redis.call('SET', KEYS[1], ARGV[1] .. ':pending', 'EX', 600)\n"
-        "error('inject-apply-and-restore-failure')\n"
-    )
-    original_eval = redis_sync.eval
 
-    def wrapper(script: str, numkeys: int, *keys_and_args: str) -> Any:
-        return original_eval(fault, numkeys, *keys_and_args)
+    def fail(commit_id: str, *_args: Any) -> str:
+        state_sync.set(live(DATA_NAMESPACE, "k"), json.dumps("new"))
+        state_sync.set(
+            f"core:storage_commit:{commit_id}", f"{commit_id}:pending", ex=600
+        )
+        raise RuntimeError("injected apply failure")
 
-    monkeypatch.setattr(redis_sync, "eval", wrapper)
+    monkeypatch.setattr(state_sync, "apply_commit_with_outcome", fail)
     txn = await _begin(manager)
     txn.context.storage.set("k", "new")
     with pytest.raises(CommitOutcomeUnknown):
         await txn.commit()
-    # The candidate value may be live, so the outcome is uncertain, not "open".
     assert txn.state == "uncertain"
-    assert read_json(redis_sync, live(DATA_NAMESPACE, "k")) == "new"
+    assert read_json(state_sync, live(DATA_NAMESPACE, "k")) == "new"
     assert manager.read_commit_outcome(txn.commit_id) == "pending"
     with pytest.raises(CommitOutcomeUnknown):
         txn.discard()
 
 
 async def test_rolled_back_receipt_on_lost_reply_marks_open(
-    manager: StorageManager, redis_sync: SyncRedis, monkeypatch: pytest.MonkeyPatch
+    manager: StorageManager, state_sync: StateStore, monkeypatch: pytest.MonkeyPatch
 ) -> None:
     manager.scoped(SLUG).set("k", "old")
 
-    def wrapper(script: str, numkeys: int, *keys_and_args: str) -> Any:
-        redis_sync.set(
-            keys_and_args[0], f"{keys_and_args[1]}:rolled_back", ex=600
+    def fail(commit_id: str, *_args: Any) -> str:
+        state_sync.set(
+            f"core:storage_commit:{commit_id}", f"{commit_id}:rolled_back", ex=600
         )
         raise RuntimeError("connection lost")
 
-    monkeypatch.setattr(redis_sync, "eval", wrapper)
+    monkeypatch.setattr(state_sync, "apply_commit_with_outcome", fail)
     txn = await _begin(manager)
     txn.context.storage.set("k", "new")
     with pytest.raises(StorageError):
         await txn.commit()
     assert txn.state == "open"
-    assert read_json(redis_sync, live(DATA_NAMESPACE, "k")) == "old"
+    assert read_json(state_sync, live(DATA_NAMESPACE, "k")) == "old"
 
 
 async def test_pending_receipt_replay_is_uncertain_without_reapply(
-    manager: StorageManager, redis_sync: SyncRedis
+    manager: StorageManager, state_sync: StateStore
 ) -> None:
     txn = await _begin(manager)
-    redis_sync.set(
+    state_sync.set(
         f"core:storage_commit:{txn.commit_id}", f"{txn.commit_id}:pending", ex=600
     )
     txn.context.storage.set("k", "new")
@@ -649,19 +643,19 @@ async def test_pending_receipt_replay_is_uncertain_without_reapply(
         await txn.commit()
     assert txn.state == "uncertain"
     # A pending receipt must not be replayed blindly.
-    assert redis_sync.get(live(DATA_NAMESPACE, "k")) is None
+    assert state_sync.get(live(DATA_NAMESPACE, "k")) is None
 
 
 async def test_conflicting_receipt_is_rejected(
-    manager: StorageManager, redis_sync: SyncRedis
+    manager: StorageManager, state_sync: StateStore
 ) -> None:
     manager.scoped(SLUG).set("k", "old")
     txn = await _begin(manager)
-    redis_sync.set(
+    state_sync.set(
         f"core:storage_commit:{txn.commit_id}", "other-id:committed", ex=600
     )
     txn.context.storage.set("k", "new")
     with pytest.raises(StorageError):
         await txn.commit()
     assert txn.state == "open"
-    assert read_json(redis_sync, live(DATA_NAMESPACE, "k")) == "old"
+    assert read_json(state_sync, live(DATA_NAMESPACE, "k")) == "old"

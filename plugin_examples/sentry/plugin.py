@@ -607,7 +607,7 @@ class SentryPlugin(MCPPlugin):
 
     def __init__(self, ctx: PluginContext) -> None:
         super().__init__(ctx)
-        self._last_status: Status = Status.NOT_CONNECTED
+        self._statuses: dict[str, Status] = {}
 
     # --- required methods --------------------------------------------
 
@@ -631,10 +631,10 @@ class SentryPlugin(MCPPlugin):
 
     def connect(self) -> ConnectResult:
         if self._token() is None:
-            self._last_status = Status.NOT_CONNECTED
+            self._statuses[self.ctx.account_id] = Status.NOT_CONNECTED
             return ConnectResult(status=Status.NOT_CONNECTED, message="No Sentry auth token.")
         status = self._probe()
-        self._last_status = status
+        self._statuses[self.ctx.account_id] = status
         messages = {
             Status.CONNECTED: "Connected with the stored Sentry auth token.",
             Status.AUTH_EXPIRED: "Sentry rejected the auth token.",
@@ -645,10 +645,10 @@ class SentryPlugin(MCPPlugin):
 
     def ping(self) -> Status:
         if self._token() is None:
-            self._last_status = Status.NOT_CONNECTED
+            self._statuses[self.ctx.account_id] = Status.NOT_CONNECTED
             return Status.NOT_CONNECTED
         status = self._probe()
-        self._last_status = status
+        self._statuses[self.ctx.account_id] = status
         return status
 
     def invoke_tool(self, name: str, args: dict[str, Any]) -> ToolResult:
@@ -770,7 +770,9 @@ class SentryPlugin(MCPPlugin):
     def _tool_whoami(self, args: dict[str, Any]) -> dict[str, Any]:
         return {
             "mode": AuthMode.API_KEY.value,
-            "connected": self._token() is not None and self._last_status is Status.CONNECTED,
+            "connected": self._token() is not None and self._statuses.get(
+                self.ctx.account_id, Status.NOT_CONNECTED
+            ) is Status.CONNECTED,
             "credential_present": self._token() is not None,
             "base_url": _base_url(),
         }

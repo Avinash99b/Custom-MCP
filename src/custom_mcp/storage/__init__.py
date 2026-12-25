@@ -1,3 +1,1 @@
-"""Infrastructure adapters (Redis clients)."""
-
-from __future__ import annotations
+"""Infrastructure adapters (SQLite state storage)."""

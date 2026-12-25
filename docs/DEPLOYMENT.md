@@ -1,106 +1,90 @@
 # Deploying Custom MCP
 
-This is the operator walkthrough for running the gateway with Docker. For the
-security posture and the checklist of controls, read
-[`docs/SECURITY.md`](SECURITY.md) first.
+This is the operator walkthrough for running the single-instance gateway with
+Docker. Read [`docs/SECURITY.md`](SECURITY.md) first.
 
 ## What you are deploying
 
-- `app` — the Python service (`custom-mcp = custom_mcp.main:run`) built from the
-  repository `Dockerfile`. It runs as a **non-root** user (`app`, uid 10001) and
-  persists plugin packages and state under `/data` (`DATA_DIR`).
-- `redis` — a private `redis:7-alpine` with append-only file (AOF) persistence.
-  It is on an internal Compose network with **no published host port**.
-
-Both services are defined in `docker-compose.yml`. The named volumes are `data`
-(mounted at `/data` in `app`) and `redis-data` (mounted at `/data` in `redis`,
-held by Redis AOF).
+- One `app` container built from the repository `Dockerfile`, running as the
+  non-root user `app` (uid 10001), one uvicorn worker, with 512 MB RAM and 0.2
+  vCPU limits in the shipped `docker-compose.yml`.
+- One persistent 6 GB block volume mounted at `/data` (`DATA_DIR`). All
+  persistent state lives there: `state.db` (SQLite WAL, `synchronous=FULL`),
+  plugin ZIPs (`packages/`), extracted code (`plugins/`) and scratch (`tmp/`).
+- No Redis service, no second replica. An exclusive lock file
+  `DATA_DIR/instance.lock` makes a second process fail at startup.
 
 > **Read the warnings at the bottom of this page before going to production.**
-> They are not optional.
 
 ## Prerequisites
 
-- Docker Engine with the Compose v2 plugin (`docker compose`, not
-  `docker-compose`).
-- A public HTTPS origin you will put a TLS-terminating reverse proxy in front of.
-- A strong owner secret (`MCP_SECRET`).
+- Docker Engine with the Compose v2 plugin.
+- A persistent block disk/volume mounted at `/data` (6 GB recommended).
+- A public HTTPS origin with a TLS-terminating reverse proxy.
+- A strong owner secret (`MCP_SECRET`) and a separate credential master key
+  (`CREDENTIALS_MASTER_KEY`).
 
 ## Required environment
 
 | Variable | Required | Notes |
 |----------|----------|-------|
-| `MCP_SECRET` | **Yes** | The single owner secret. Must be **at least 16 characters**; the app refuses to start otherwise (`src/custom_mcp/config.py`). Used to authenticate API/MCP requests and to authorize dashboard login. Generate one, for example `python -c "import secrets; print(secrets.token_urlsafe(48))"`. |
-| `BASE_URL` | **Yes** | The public origin the gateway is reachable at, as a **bare `http(s)` origin** — no path, no trailing slash, no query/fragment/userinfo (`config.py`). `https://…` enables `Secure` session cookies automatically; `http://` is acceptable only for local use. |
+| `MCP_SECRET` | **Yes** | Owner secret, at least 16 characters. Used for API/MCP bearer auth and dashboard login. Generate with `python -c "import secrets; print(secrets.token_urlsafe(48))"`. |
+| `CREDENTIALS_MASTER_KEY` | **Yes** | 32-byte AES-256-GCM key encoded as URL-safe base64 or 64 hex chars. Generate with `python -c "import base64,secrets; print(base64.urlsafe_b64encode(secrets.token_bytes(32)).decode())"`. Set it in the hosting platform's secret settings and keep an offline copy. There is no default or auto-generated key. Startup fails if it is missing or cannot decrypt existing credentials. Read once at startup and removed from `os.environ`. |
+| `BASE_URL` | **Yes** | Public bare `http(s)` origin, no path/trailing slash/query. `https://` enables Secure session cookies. |
 
-Everything else has a default and is optional: `REDIS_URL` (Compose pins it to
-`redis://redis:6379/0`), `DATA_DIR` (`/data`), `HOST` (`0.0.0.0`), `PORT`
-(`8000`), `COOKIE_SECURE` (derives from `BASE_URL` scheme), `SESSION_TTL_HOURS`
-(default 168), `LOG_LEVEL`, and the ping/tool/worker timeout and size limits — see
-`.env.example` and `src/custom_mcp/config.py`.
+Optional defaults (see `.env.example`): `DATA_DIR=/data`, `HOST=0.0.0.0`,
+`PORT=8000`, `COOKIE_SECURE` (derived from `BASE_URL`), `SESSION_TTL_HOURS=168`,
+`LOG_LEVEL=INFO`, `PLUGIN_IDLE_SECONDS=300`, `MAX_TOOL_CALLS=2`,
+`TOOL_QUEUE_MAX=8`, `TOOL_QUEUE_WAIT_SECONDS=10`, `MEMORY_SOFT_LIMIT_MB`
+(80% of the cgroup limit or 400 if unknown), `PING_INTERVAL_SECONDS=900`,
+`PING_TIMEOUT_SECONDS=10`, `PING_FAIL_THRESHOLD=3`, `SCRIPT_TIMEOUT_SECONDS=60`,
+`SCRIPT_CPU_SECONDS=5`, `SCRIPT_MEMORY_MB=32`, `SCRIPT_MAX_CALLS=100`,
+`SCRIPT_MAX_CONCURRENT=1`, `RESULT_TTL_SECONDS=3600`, `RESULT_MAX_KB=1024`,
+`RESULT_TOTAL_MAX_MB=500`.
 
-## Build the image
+The app fails at startup if `DATA_DIR` is not writable, if the master key is
+missing/malformed or cannot decrypt stored credentials, if more than one
+uvicorn worker is configured, or if another process holds the instance lock.
+
+## Build and run
 
 ```bash
 docker build -t custom-mcp .
-```
-
-The Dockerfile is multi-stage: dependencies are resolved deterministically from
-the committed `uv.lock`, and only the virtualenv and `src/` are copied into the
-slim runtime stage. No secret is baked into the image.
-
-## Run with Compose
-
-```bash
 cp .env.example .env
-# edit .env and set MCP_SECRET and BASE_URL
+# edit .env: set MCP_SECRET, BASE_URL and CREDENTIALS_MASTER_KEY
 docker compose up -d --build
-```
-
-`--build` rebuilds the app image. The app waits for Redis to report `healthy`
-(`depends_on: redis: condition: service_healthy`) before starting. Confirm:
-
-```bash
 docker compose ps
 curl -fsS http://127.0.0.1:8000/healthz
 # {"status":"ok"}
 ```
 
-`GET /healthz` returns `200 {"status":"ok"}` when the app can reach Redis and
-`503 {"error":{"code":"unavailable", …}}` when it cannot. The image's
-`HEALTHCHECK` probes the same endpoint. To stop without losing data, use
-`docker compose down` (keeps both named volumes); `docker compose down -v`
-**deletes** the `data` and `redis-data` volumes.
+`GET /healthz` returns `200 {"status":"ok"}` when the SQLite state database is
+reachable and `503` when it is not. The image `HEALTHCHECK` probes the same
+endpoint. Stop with `docker compose down` (keeps the `data` volume);
+`docker compose down -v` deletes it.
 
-Open the dashboard at `/` in a browser. An unauthenticated browser request is
-redirected to `/login`, where you sign in with `MCP_SECRET`.
+Open the dashboard at `/`; unauthenticated browsers are redirected to `/login`
+and sign in with `MCP_SECRET`.
 
 ## HTTPS reverse proxy (nginx)
 
-Terminate TLS at the proxy and forward to the app's published port. MCP uses
-streamable HTTP, so the proxy **must not buffer responses** and **must allow long
-read timeouts**; otherwise an MCP request can stall or be cut off.
+Terminate TLS at the proxy and forward to port 8000. MCP streamable HTTP must not
+be buffered and needs long read timeouts:
 
 ```nginx
 server {
     listen 443 ssl;
     server_name mcp.example.com;
-
     ssl_certificate     /etc/letsencrypt/live/mcp.example.com/fullchain.pem;
     ssl_certificate_key /etc/letsencrypt/live/mcp.example.com/privkey.pem;
 
     location / {
         proxy_pass http://127.0.0.1:8000;
-
-        # HTTP/1.1 to the backend, with upgrade handling for streaming.
         proxy_http_version 1.1;
         proxy_set_header Connection "";
         proxy_set_header Upgrade $http_upgrade;
-
         proxy_set_header Host $host;
         proxy_set_header X-Real-IP $remote_addr;
-
-        # MCP streaming: never buffer, and allow long-lived reads.
         proxy_buffering off;
         proxy_request_buffering off;
         proxy_read_timeout 3600s;
@@ -109,112 +93,84 @@ server {
 }
 ```
 
-Set `BASE_URL=https://mcp.example.com` to match this proxy. The app compares the
-browser `Origin`/`Referer` against `BASE_URL` exactly for CSRF, so the public
-origin must be the one users actually visit.
+Set `BASE_URL=https://mcp.example.com` to match. Login rate limiting keys on the
+transport peer IP and deliberately ignores `X-Forwarded-For`; behind a proxy all
+logins share the proxy bucket. The application does not terminate TLS.
 
-> **Rate-limit note.** Login rate limiting keys on the *transport peer* IP and
-> deliberately ignores `X-Forwarded-For` (it is spoofable). Behind a proxy, all
-> logins therefore share the proxy's IP and one rate-limit bucket. This is safe
-> but coarse; if you need per-client limits, add them at the proxy.
+## Volumes, state and backups
 
-## Volumes, backup and restore
+- `data` mounted at `/data`: `state.db` (plus WAL/SHM files), `packages/*.zip`,
+  `plugins/*`, `tmp/*`, `instance.lock`. Losing this volume loses installed
+  plugins and all dashboard/plugin state. Credentials inside `state.db` are
+  AES-GCM encrypted; the master key is **not** stored there.
+- Application backup: Settings -> **Download backup** streams a ZIP from
+  `/api/backup`. Format v2 includes account metadata (id, label, note, auth mode,
+  status), plaintext plugin data, and **encrypted** credential ciphertexts.
+  `backup.json` carries `encrypted: true` and an encrypted `check_value`.
+  Restore (`POST /api/restore`, `mode=skip|replace`, optional `slugs=a,b`)
+  decrypts the check value and every secret before changing anything; a wrong
+  master key fails with 422 and modifies nothing. Restore also accepts legacy v1
+  plaintext backups, placing their credentials into the `default` account.
 
-- `data` (→ `/data`): stored plugin ZIPs (`packages/{slug}.zip`), the extracted
-  code regenerated on startup (`plugins/{slug}/`), and scratch. Losing it loses
-  your installed plugins.
-- `redis-data` (→ `/data` in Redis): AOF holding plugin data **and secrets**,
-  dashboard sessions, OAuth state and redacted plugin logs. With AOF on, this
-  survives restarts.
+Back up the master key separately and offline. **Losing the master key loses
+every credential**; restoring a new-format backup requires the same key.
 
-Inspect or snapshot a volume with Docker:
+## Upgrading from the Redis version
 
-```bash
-docker volume ls
-docker run --rm -v custom-mcp_data:/data -v "$PWD":/backup alpine \
-  tar czf /backup/data-volume.tgz -C /data .
-```
+There is no automatic Redis-to-SQLite migration tool. To preserve existing
+plugins and credentials:
 
-The application-level backup is the supported portable path: in the dashboard's
-**Settings** area, **Download backup** streams a ZIP
-(`GET /api/backup`) containing every plugin's package plus `data.json` and
-`secrets.json`, and **Restore** (`POST /api/restore`) imports one in `skip` or
-`replace` mode. See the README's [Backup and restore](../README.md#backup-and-restore)
-section for the exact archive layout.
+1. Before upgrading, use the **old version's** Settings -> **Download backup**
+   to export a portable backup ZIP (legacy v1 format) and store it safely.
+2. Stop the old stack. Upgrade the code and start the new version with
+   `CREDENTIALS_MASTER_KEY` set. `REDIS_URL` is ignored; if it is present while
+   the new database is empty, startup logs a clear warning pointing back to
+   these steps.
+3. Open the dashboard and restore that backup via Settings -> **Restore** (or
+   `POST /api/restore`). Legacy credentials are put into each plugin's `default`
+   account and reconnected using their stored auth mode.
+4. Add additional accounts in each plugin dialog (label, note, auth mode) as
+   needed; configure their credentials via account Connect.
 
-> **The backup ZIP is plaintext.** It contains every plugin's stored credentials
-> and the reserved `core.*` secrets in readable JSON. Store it encrypted, and
-> never commit, email or share it.
+On subsequent upgrades, new-format backups already include encrypted secrets.
+Restore them with the same `CREDENTIALS_MASTER_KEY`.
 
-## Upgrade procedure
+## Logs and health
 
-```bash
-git pull                       # or check out the new revision
-docker compose up -d --build   # rebuild the app image and recreate the container
-```
-
-There is no separate migration step. On startup the manager validates settings
-and Redis, cleans scratch, re-extracts each stored package, loads/mounts plugins
-and reconnects stored auth modes, then starts the health scheduler. A
-replacement/reload is transactional, so a package that fails to load restores the
-previous code instead of destroying a working plugin.
-
-If a storage commit's outcome could not be reconciled, startup **fails fast**
-with an "unresolved plugin upgrade" error and preserves both old and new code
-under `DATA_DIR/tmp/pending-*` for operator reconciliation; it will not load a
-possibly-mixed state. Do not delete those directories unless you have decided
-which generation to keep.
-
-## Logs
-
-- **Service logs** are structured JSON on stdout:
-  `docker compose logs -f app` (and `redis`). Set `LOG_LEVEL` in `.env` to
-  control verbosity.
-- **Per-plugin logs** are redacted, capped at 200 entries, and shown in the
-  dashboard plugin detail view; they live in Redis at `core:logs:{slug}`.
-  Credentials are redacted before they are written (see
-  [`docs/SECURITY.md`](SECURITY.md) control 8).
-
-## Health endpoint
-
-`GET /healthz` is public and unauthenticated. It pings Redis and returns
-`{"status":"ok"}` with `Cache-Control: no-store` on success, or `503` when Redis
-is unavailable. Use it for load balancers, uptime checks and the container
-`HEALTHCHECK`.
+- Service logs are structured JSON on stdout: `docker compose logs -f app`.
+- Per-plugin logs are redacted, capped at 200 entries, stored in SQLite and
+  shown in the dashboard (default last 50).
+- `GET /healthz` is public, `Cache-Control: no-store`, and checks SQLite.
 
 ## Required warnings
 
-1. **Redis without persistence loses credentials on restart.** Every
-   `plugin:{slug}:secret:*` credential and every dashboard session lives in
-   Redis. The shipped `docker-compose.yml` enables AOF (`--appendonly yes
-   --appendfsync everysec`) on the `redis-data` named volume so they survive. If
-   you run Redis without persistence, a restart silently drops all stored
-   credentials and sessions.
-2. **Trusted plugin code can read the environment.** Plugins are trusted
-   in-process Python. A plugin can read `MCP_SECRET`, `REDIS_URL` and every other
-   environment variable, and can access the network and filesystem as the
-   runtime user. Only install plugins you trust; there is no sandbox.
-3. **Backups are PLAINTEXT.** `/api/backup` produces an unencrypted ZIP
-   containing credentials. Treat it like a password and store it encrypted.
-4. **NEVER expose Redis publicly.** Redis has no authentication configured by
-   this app and holds sessions, credentials and OAuth state. Keep it on the
-   private Compose network; the shipped stack publishes no Redis port. Never
-   `ports:`-publish `6379`.
-5. **HTTPS is required outside local use.** `MCP_SECRET` and bearer tokens cross
-   the wire on every API/MCP call. Terminate TLS at a reverse proxy and set
-   `BASE_URL` to the `https://` origin. A bare `http://` `BASE_URL` is for
-   localhost only.
+1. **Losing `CREDENTIALS_MASTER_KEY` loses every credential.** Keep it in the
+   platform secret store and an offline copy outside `/data`; never commit it.
+   Startup fails rather than starting with undecryptable credentials.
+2. **Trusted plugin code can read the remaining environment.** Plugins are
+   trusted in-process Python. The master key is removed from `os.environ` at
+   startup, but a plugin can still read `MCP_SECRET`, `DATA_DIR` and other
+   variables, access the network/filesystem as the runtime user, and inspect
+   in-process state. There is no sandbox. Only install plugins you trust.
+3. **Backups are sensitive.** New backups keep secrets encrypted, but contain
+   account metadata and plaintext plugin data, and old v1 archives are
+   plaintext. Treat every backup like a password; store it encrypted.
+4. **Single instance only.** Do not run multiple replicas or workers against one
+   data directory. The instance lock rejects a second process; more than one
+   uvicorn worker fails at startup. One worker only is the supported deployment.
+5. **HTTPS is required outside local use.** `MCP_SECRET`, bearer tokens and
+   dashboard sessions cross the wire on API/MCP calls. Terminate TLS at a reverse
+   proxy and set `BASE_URL` to the `https://` origin.
 
 ## Local (non-Docker) quick start
-
-For development without containers:
 
 ```bash
 uv sync
 export MCP_SECRET="a-strong-secret-value"
+export CREDENTIALS_MASTER_KEY="$(python -c 'import base64,secrets; print(base64.urlsafe_b64encode(secrets.token_bytes(32)).decode())')"
 export BASE_URL="http://127.0.0.1:8000"
-redis-server &          # must be reachable at REDIS_URL
+export DATA_DIR="./data"
 uv run custom-mcp
 ```
 
-The dashboard is then at `http://127.0.0.1:8000/` and health at `/healthz`.
+The dashboard is at `http://127.0.0.1:8000/` and health at `/healthz`.

@@ -289,6 +289,141 @@ async def set_plugin_multiplex(request: Request) -> Response:
     return _json(detail)
 
 
+async def _read_account_json(request: Request) -> dict[str, Any] | Response:
+    declared = _declared_length(request)
+    if declared is not None and declared < 0:
+        return plugin_error("invalid_request", "The request body is invalid.")
+    if declared is not None and declared > _CONNECT_BODY_LIMIT:
+        return plugin_error("payload_too_large", "The request body is too large.")
+    bounded = Request(
+        request.scope,
+        receive=_BoundedReceive(request._receive, _CONNECT_BODY_LIMIT),
+    )
+    try:
+        raw = await bounded.body()
+    except _BodyTooLargeError:
+        return plugin_error("payload_too_large", "The request body is too large.")
+    try:
+        parsed = json.loads(raw) if raw.strip() else None
+    except (TypeError, ValueError):
+        return plugin_error("invalid_request", "The request body is invalid.")
+    if not isinstance(parsed, dict):
+        return plugin_error("invalid_request", "The request body must be a JSON object.")
+    return parsed
+
+
+async def list_accounts(request: Request) -> Response:
+    slug = request.path_params.get("slug", "")
+    if not is_valid_slug(slug):
+        return plugin_error("not_found", "No such plugin.")
+    accounts = await _manager(request).list_accounts(slug)
+    if accounts is None:
+        return plugin_error("not_found", "No such plugin.")
+    return _json({"accounts": accounts})
+
+
+async def create_account(request: Request) -> Response:
+    slug = request.path_params.get("slug", "")
+    if not is_valid_slug(slug):
+        return plugin_error("not_found", "No such plugin.")
+    body = await _read_account_json(request)
+    if isinstance(body, Response):
+        return body
+    account_id = body.get("id", body.get("account_id"))
+    if not isinstance(account_id, str):
+        return plugin_error("invalid_request", "An account id is required.")
+    label = body.get("label")
+    note = body.get("note", "")
+    try:
+        account = await _manager(request).create_account(
+            slug, account_id, label=label, note=note
+        )
+    except PluginConnectError as exc:
+        return plugin_error(exc.code, exc.message)
+    return _json(account, status_code=201)
+
+
+async def update_account(request: Request) -> Response:
+    slug = request.path_params.get("slug", "")
+    account_id = request.path_params.get("account", "")
+    if not is_valid_slug(slug):
+        return plugin_error("not_found", "No such plugin.")
+    body = await _read_account_json(request)
+    if isinstance(body, Response):
+        return body
+    try:
+        account = await _manager(request).update_account(
+            slug, account_id, label=body.get("label"), note=body.get("note")
+        )
+    except PluginConnectError as exc:
+        return plugin_error(exc.code, exc.message)
+    return _json(account)
+
+
+async def delete_account(request: Request) -> Response:
+    slug = request.path_params.get("slug", "")
+    account_id = request.path_params.get("account", "")
+    if not is_valid_slug(slug):
+        return plugin_error("not_found", "No such plugin.")
+    try:
+        await _manager(request).delete_account(slug, account_id)
+    except PluginConnectError as exc:
+        return plugin_error(exc.code, exc.message)
+    return Response(status_code=204, headers=_NO_STORE)
+
+
+async def connect_account(request: Request) -> Response:
+    slug = request.path_params.get("slug", "")
+    account_id = request.path_params.get("account", "")
+    if not is_valid_slug(slug):
+        return plugin_error("not_found", "No such plugin.")
+    body = await _parse_connect_body(request)
+    if isinstance(body, Response):
+        return body
+    manager = _manager(request)
+    if await manager.detail(slug) is None:
+        return plugin_error("not_found", "No such plugin.")
+    try:
+        detail = await manager.connect(
+            slug,
+            mode=body["mode"],
+            credentials=body["credentials"],
+            account_id=account_id,
+        )
+    except PluginConnectError as exc:
+        return plugin_error(exc.code, exc.message)
+    return _json(detail)
+
+
+async def disconnect_account(request: Request) -> Response:
+    slug = request.path_params.get("slug", "")
+    account_id = request.path_params.get("account", "")
+    if not is_valid_slug(slug):
+        return plugin_error("not_found", "No such plugin.")
+    manager = _manager(request)
+    if await manager.detail(slug) is None:
+        return plugin_error("not_found", "No such plugin.")
+    try:
+        detail = await manager.disconnect(slug, account_id=account_id)
+    except PluginConnectError as exc:
+        return plugin_error(exc.code, exc.message)
+    return _json(detail)
+
+
+async def ping_account(request: Request) -> Response:
+    slug = request.path_params.get("slug", "")
+    account_id = request.path_params.get("account", "")
+    if not is_valid_slug(slug):
+        return plugin_error("not_found", "No such plugin.")
+    manager = _manager(request)
+    if await manager.get_account_view(slug, account_id) is None:
+        return plugin_error("not_found", "No such account.")
+    health = request.app.state.health
+    await health.check_account(slug, account_id)
+    row = await manager.get_account_view(slug, account_id)
+    return _json(row)
+
+
 async def disconnect_plugin(request: Request) -> Response:
     """Run ``on_disconnect``, wipe every secret and reset mode/status."""
     slug = request.path_params.get("slug", "")
@@ -398,6 +533,41 @@ plugin_routes = [
     Route("/api/plugins/import", import_plugin, methods=["POST"]),
     Route("/api/plugins", list_plugins, methods=["GET"]),
     Route("/api/plugins/{slug}/reload", reload_plugin, methods=["POST"]),
+    Route(
+        "/api/plugins/{slug}/accounts",
+        list_accounts,
+        methods=["GET"],
+    ),
+    Route(
+        "/api/plugins/{slug}/accounts",
+        create_account,
+        methods=["POST"],
+    ),
+    Route(
+        "/api/plugins/{slug}/accounts/{account}/connect",
+        connect_account,
+        methods=["POST"],
+    ),
+    Route(
+        "/api/plugins/{slug}/accounts/{account}/disconnect",
+        disconnect_account,
+        methods=["POST"],
+    ),
+    Route(
+        "/api/plugins/{slug}/accounts/{account}/ping",
+        ping_account,
+        methods=["POST"],
+    ),
+    Route(
+        "/api/plugins/{slug}/accounts/{account}",
+        update_account,
+        methods=["PATCH", "PUT"],
+    ),
+    Route(
+        "/api/plugins/{slug}/accounts/{account}",
+        delete_account,
+        methods=["DELETE"],
+    ),
     Route("/api/plugins/{slug}/connect", connect_plugin, methods=["POST"]),
     Route("/api/plugins/{slug}/disconnect", disconnect_plugin, methods=["POST"]),
     Route(
@@ -411,14 +581,21 @@ plugin_routes = [
 ]
 
 __all__ = [
+    "connect_account",
     "connect_plugin",
+    "create_account",
+    "delete_account",
     "delete_plugin",
+    "disconnect_account",
     "disconnect_plugin",
     "import_plugin",
+    "list_accounts",
     "list_plugins",
+    "ping_account",
     "plugin_detail",
     "plugin_logs",
     "plugin_routes",
     "reload_plugin",
     "set_plugin_multiplex",
+    "update_account",
 ]

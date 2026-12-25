@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import base64
 import io
 import json
 import stat
@@ -15,6 +16,9 @@ from starlette.requests import Request
 from tests.runtime_cases.builders import make_runtime_zip
 
 TEST_SECRET = "correct-horse-battery-staple"
+TEST_MASTER_KEY = base64.urlsafe_b64encode(
+    b"0123456789abcdef0123456789abcdef"
+).decode()
 TEST_BASE_URL = "https://mcp.example.com"
 
 HELLO_EXAMPLE_DIR = Path(__file__).resolve().parent.parent / "plugin_examples" / "hello"
@@ -127,7 +131,11 @@ def build_env(**overrides: str | None) -> dict[str, str]:
     A value of ``None`` removes the key, which lets tests exercise missing
     required variables.
     """
-    env: dict[str, str] = {"MCP_SECRET": TEST_SECRET, "BASE_URL": TEST_BASE_URL}
+    env: dict[str, str] = {
+        "MCP_SECRET": TEST_SECRET,
+        "BASE_URL": TEST_BASE_URL,
+        "CREDENTIALS_MASTER_KEY": TEST_MASTER_KEY,
+    }
     for key, value in overrides.items():
         if value is None:
             env.pop(key, None)
@@ -172,6 +180,7 @@ __all__ = [
     "HELLO_EXAMPLE_DIR",
     "PLUGIN_SOURCE",
     "TEST_BASE_URL",
+    "TEST_MASTER_KEY",
     "TEST_SECRET",
     "JsonLogCapture",
     "build_env",

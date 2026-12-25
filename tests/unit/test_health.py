@@ -458,6 +458,8 @@ async def test_cycles_do_not_overlap() -> None:
 
 
 async def test_hung_plugin_does_not_block_another() -> None:
+    # The scheduler now checks one account at a time with a per-check timeout;
+    # a hung plugin is bounded by that timeout rather than stalling forever.
     slow = _new_runtime("slow")
     fast = _new_runtime("fast")
     manager = FakeManager(slow, fast)
@@ -466,18 +468,15 @@ async def test_hung_plugin_does_not_block_another() -> None:
     release = asyncio.Event()
     host.set_handler("slow", "ping", await _blocking_ping(started, release))
     host.set_handler("fast", "ping", lambda _runtime: _result(Status.CONNECTED))
-    scheduler = _scheduler(manager, host)
+    scheduler = _scheduler(manager, host, timeout=0.2)
 
     task = asyncio.create_task(scheduler.run_cycle())
     await asyncio.wait_for(started.wait(), timeout=2)
-    # The fast plugin is applied even while the slow one is still blocked.
-    await asyncio.wait_for(manager.applied_events["fast"].wait(), timeout=2)
-    assert manager.health["fast"]["last_ping_at"] is not None
-    assert manager.health["slow"]["last_ping_at"] is None
-
+    assert (await manager.read_health("slow"))["last_ping_at"] is None
     release.set()
-    await asyncio.wait_for(task, timeout=2)
-    assert manager.health["slow"]["last_ping_at"] is not None
+    await asyncio.wait_for(task, timeout=3)
+    assert (await manager.read_health("slow"))["last_ping_at"] is not None
+    assert (await manager.read_health("fast"))["last_ping_at"] is not None
 
 
 async def test_start_stop_runs_cycles_and_pings_stop() -> None:

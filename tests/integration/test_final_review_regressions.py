@@ -48,7 +48,7 @@ from starlette.applications import Starlette
 
 from custom_mcp.config import Settings
 from custom_mcp.main import create_app
-from custom_mcp.storage.redis_client import AsyncRedis, SyncRedis
+from custom_mcp.storage.state import AsyncStateStore, StateStore
 from mcp import ClientSession
 from tests.helpers import TEST_BASE_URL, TEST_SECRET, build_env, build_plugin_zip
 
@@ -154,7 +154,7 @@ class Plugin(MCPPlugin):
 
 
 async def test_reload_never_publishes_an_unredacted_description(
-    app: Starlette, redis_sync: SyncRedis
+    app: Starlette, state_sync: StateStore
 ) -> None:
     slug = "reloadredact"
     async with _running(app) as client:
@@ -174,7 +174,7 @@ async def test_reload_never_publishes_an_unredacted_description(
         assert SECRET not in str(detail["tools"])
 
         # Make the reload's connect() block so we can read the detail mid-flight.
-        redis_sync.set(f"plugin:{slug}:data:slow", "true")
+        state_sync.set(f"plugin:{slug}:data:slow", "true")
         assert _current_module(slug) is not None
 
         reload_task = asyncio.ensure_future(
@@ -270,14 +270,14 @@ class Plugin(MCPPlugin):
 
 
 async def test_slow_inflight_call_write_survives_a_replace(
-    app: Starlette, redis_sync: SyncRedis
+    app: Starlette, state_sync: StateStore
 ) -> None:
     slug = "slowwrite"
     async with _running(app) as client:
         assert (
             await _import(client, build_plugin_zip(slug=slug, plugin_source=_SLOW_V1))
         ).status_code == 201
-        redis_sync.set(f"plugin:{slug}:data:counter", "100")
+        state_sync.set(f"plugin:{slug}:data:counter", "100")
 
         async def slow_call() -> Any:
             async with _wire_session(app, slug) as session:
@@ -295,7 +295,7 @@ async def test_slow_inflight_call_write_survives_a_replace(
         assert '"counter": 101' in result.content[0].text
         assert (await replace).status_code == 201
         # The successful call's write must not have been dropped by the seal.
-        assert redis_sync.get(f"plugin:{slug}:data:counter") == "101"
+        assert state_sync.get(f"plugin:{slug}:data:counter") == "101"
 
 
 # --- N1: one drain budget per generation, idle SSE streams are not drained ----
@@ -374,7 +374,7 @@ async def _open_sse_stream(app: Starlette, slug: str) -> AsyncIterator[None]:
 
 
 async def test_idle_sse_stream_does_not_delay_a_replace(
-    tmp_path: Any, redis_async: AsyncRedis, redis_sync: SyncRedis
+    tmp_path: Any, state_async: AsyncStateStore, state_sync: StateStore
 ) -> None:
     """An open GET stream must not be counted as in-flight request traffic.
 
@@ -387,8 +387,8 @@ async def test_idle_sse_stream_does_not_delay_a_replace(
         settings=Settings.from_env(
             build_env(DATA_DIR=str(tmp_path / "data"), TOOL_TIMEOUT_SECONDS="10")
         ),
-        redis_async=redis_async,
-        redis_sync=redis_sync,
+        state_async=state_async,
+        state_sync=state_sync,
     )
     router = app.state.mcp_router
     drain_calls: list[tuple[int, float]] = []
@@ -429,7 +429,7 @@ async def test_idle_sse_stream_does_not_delay_a_replace(
 
 
 async def test_one_replace_pays_the_drain_budget_once(
-    tmp_path: Any, redis_async: AsyncRedis, redis_sync: SyncRedis
+    tmp_path: Any, state_async: AsyncStateStore, state_sync: StateStore
 ) -> None:
     """A POST that outlives the budget must not be waited for twice.
 
@@ -442,8 +442,8 @@ async def test_one_replace_pays_the_drain_budget_once(
         settings=Settings.from_env(
             build_env(DATA_DIR=str(tmp_path / "data"), TOOL_TIMEOUT_SECONDS="20")
         ),
-        redis_async=redis_async,
-        redis_sync=redis_sync,
+        state_async=state_async,
+        state_sync=state_sync,
     )
     router = app.state.mcp_router
     budget = 2.0
@@ -503,7 +503,7 @@ async def test_one_replace_pays_the_drain_budget_once(
 
 
 async def test_shutdown_is_bounded_with_an_open_sse_stream(
-    tmp_path: Any, redis_async: AsyncRedis, redis_sync: SyncRedis
+    tmp_path: Any, state_async: AsyncStateStore, state_sync: StateStore
 ) -> None:
     """Shutdown must not wait a drain budget for an idle client.
 
@@ -516,8 +516,8 @@ async def test_shutdown_is_bounded_with_an_open_sse_stream(
         settings=Settings.from_env(
             build_env(DATA_DIR=str(tmp_path / "data"), TOOL_TIMEOUT_SECONDS="30")
         ),
-        redis_async=redis_async,
-        redis_sync=redis_sync,
+        state_async=state_async,
+        state_sync=state_sync,
     )
     router = app.state.mcp_router
 
@@ -711,7 +711,7 @@ async def _install_and_connect(
 
 
 async def test_schema_embedded_secret_is_redacted_on_both_surfaces(
-    app: Starlette, redis_sync: SyncRedis
+    app: Starlette, state_sync: StateStore
 ) -> None:
     """A credential in any schema string leaf must not reach either surface."""
     slug = "schemaredact"
@@ -742,7 +742,7 @@ async def test_schema_embedded_secret_is_redacted_on_both_surfaces(
 
 
 async def test_secret_in_a_tool_name_drops_only_that_tool(
-    app: Starlette, redis_sync: SyncRedis
+    app: Starlette, state_sync: StateStore
 ) -> None:
     """A tool whose *name* embeds a credential cannot be safely renamed."""
     slug = "nameredact"
@@ -762,7 +762,7 @@ async def test_secret_in_a_tool_name_drops_only_that_tool(
 
 
 async def test_schema_that_cannot_survive_redaction_is_dropped(
-    app: Starlette, redis_sync: SyncRedis
+    app: Starlette, state_sync: StateStore
 ) -> None:
     """A credential must never be surfaced, even at the cost of dropping a tool.
 

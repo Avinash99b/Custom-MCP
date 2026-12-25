@@ -11,7 +11,8 @@ from dataclasses import dataclass, field
 from functools import lru_cache
 from urllib.parse import urlsplit
 
-DEFAULT_REDIS_URL = "redis://localhost:6379/0"
+from custom_mcp.crypto import CredentialKeyError, parse_master_key
+
 DEFAULT_DATA_DIR = "./data"
 DEFAULT_HOST = "0.0.0.0"
 DEFAULT_PORT = 8000
@@ -104,13 +105,45 @@ def _parse_base_url(raw: str | None) -> str:
     return f"{parts.scheme}://{parts.netloc}"
 
 
+
+def _cgroup_memory_limit_mb() -> int | None:
+    """Read the container cgroup memory limit in MiB when one is exposed."""
+    candidates = (
+        "/sys/fs/cgroup/memory.max",
+        "/sys/fs/cgroup/memory/memory.limit_in_bytes",
+    )
+    for candidate in candidates:
+        try:
+            with open(candidate, encoding="ascii") as handle:
+                raw = handle.read().strip()
+        except OSError:
+            continue
+        if raw in ("", "max"):
+            continue
+        try:
+            value = int(raw)
+        except ValueError:
+            continue
+        if value <= 0 or value >= 2**60:
+            continue
+        return max(1, value // (1024 * 1024))
+    return None
+
+
+def _default_memory_soft_limit_mb() -> int:
+    limit = _cgroup_memory_limit_mb()
+    if limit is None:
+        return 400
+    return max(1, int(limit * 0.8))
+
+
 @dataclass(frozen=True, slots=True)
 class Settings:
     """Validated, immutable runtime configuration."""
 
     MCP_SECRET: str = field(repr=False)
     BASE_URL: str
-    REDIS_URL: str
+    CREDENTIALS_MASTER_KEY: str = field(repr=False)
     DATA_DIR: str
     HOST: str
     PORT: int
@@ -133,6 +166,12 @@ class Settings:
     SCRIPT_MAX_CONCURRENT: int
     RESULT_TTL_SECONDS: int
     RESULT_MAX_KB: int
+    RESULT_TOTAL_MAX_MB: int
+    PLUGIN_IDLE_SECONDS: int
+    MAX_TOOL_CALLS: int
+    TOOL_QUEUE_MAX: int
+    TOOL_QUEUE_WAIT_SECONDS: int
+    MEMORY_SOFT_LIMIT_MB: int
 
     @property
     def origin(self) -> str:
@@ -160,6 +199,14 @@ class Settings:
                 f"MCP_SECRET must be at least {MIN_SECRET_LENGTH} characters"
             )
 
+        master_key = env.get("CREDENTIALS_MASTER_KEY")
+        if master_key is None or master_key.strip() == "":
+            raise ConfigError("CREDENTIALS_MASTER_KEY is required")
+        try:
+            parse_master_key(master_key)
+        except CredentialKeyError as exc:
+            raise ConfigError(str(exc)) from exc
+
         base_url = _parse_base_url(env.get("BASE_URL"))
 
         raw_cookie_secure = env.get("COOKIE_SECURE")
@@ -171,12 +218,12 @@ class Settings:
         return cls(
             MCP_SECRET=secret,
             BASE_URL=base_url,
-            REDIS_URL=env.get("REDIS_URL", DEFAULT_REDIS_URL).strip() or DEFAULT_REDIS_URL,
+            CREDENTIALS_MASTER_KEY=master_key,
             DATA_DIR=env.get("DATA_DIR", DEFAULT_DATA_DIR).strip() or DEFAULT_DATA_DIR,
             HOST=env.get("HOST", DEFAULT_HOST).strip() or DEFAULT_HOST,
             PORT=_parse_int("PORT", env.get("PORT"), DEFAULT_PORT, minimum=1, maximum=65535),
             PING_INTERVAL_SECONDS=_parse_int(
-                "PING_INTERVAL_SECONDS", env.get("PING_INTERVAL_SECONDS"), 60, minimum=1
+                "PING_INTERVAL_SECONDS", env.get("PING_INTERVAL_SECONDS"), 900, minimum=1
             ),
             PING_TIMEOUT_SECONDS=_parse_int(
                 "PING_TIMEOUT_SECONDS", env.get("PING_TIMEOUT_SECONDS"), 10, minimum=1
@@ -217,19 +264,43 @@ class Settings:
                 "SCRIPT_CPU_SECONDS", env.get("SCRIPT_CPU_SECONDS"), 5, minimum=1
             ),
             SCRIPT_MEMORY_MB=_parse_int(
-                "SCRIPT_MEMORY_MB", env.get("SCRIPT_MEMORY_MB"), 64, minimum=1
+                "SCRIPT_MEMORY_MB", env.get("SCRIPT_MEMORY_MB"), 32, minimum=1
             ),
             SCRIPT_MAX_CALLS=_parse_int(
                 "SCRIPT_MAX_CALLS", env.get("SCRIPT_MAX_CALLS"), 100, minimum=1
             ),
             SCRIPT_MAX_CONCURRENT=_parse_int(
-                "SCRIPT_MAX_CONCURRENT", env.get("SCRIPT_MAX_CONCURRENT"), 4, minimum=1
+                "SCRIPT_MAX_CONCURRENT", env.get("SCRIPT_MAX_CONCURRENT"), 1, minimum=1
             ),
             RESULT_TTL_SECONDS=_parse_int(
                 "RESULT_TTL_SECONDS", env.get("RESULT_TTL_SECONDS"), 3600, minimum=1
             ),
             RESULT_MAX_KB=_parse_int(
                 "RESULT_MAX_KB", env.get("RESULT_MAX_KB"), 1024, minimum=1
+            ),
+            RESULT_TOTAL_MAX_MB=_parse_int(
+                "RESULT_TOTAL_MAX_MB", env.get("RESULT_TOTAL_MAX_MB"), 500, minimum=1
+            ),
+            PLUGIN_IDLE_SECONDS=_parse_int(
+                "PLUGIN_IDLE_SECONDS", env.get("PLUGIN_IDLE_SECONDS"), 300, minimum=1
+            ),
+            MAX_TOOL_CALLS=_parse_int(
+                "MAX_TOOL_CALLS", env.get("MAX_TOOL_CALLS"), 2, minimum=1
+            ),
+            TOOL_QUEUE_MAX=_parse_int(
+                "TOOL_QUEUE_MAX", env.get("TOOL_QUEUE_MAX"), 8, minimum=0
+            ),
+            TOOL_QUEUE_WAIT_SECONDS=_parse_int(
+                "TOOL_QUEUE_WAIT_SECONDS",
+                env.get("TOOL_QUEUE_WAIT_SECONDS"),
+                10,
+                minimum=1,
+            ),
+            MEMORY_SOFT_LIMIT_MB=_parse_int(
+                "MEMORY_SOFT_LIMIT_MB",
+                env.get("MEMORY_SOFT_LIMIT_MB"),
+                _default_memory_soft_limit_mb(),
+                minimum=1,
             ),
         )
 

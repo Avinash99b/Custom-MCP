@@ -35,7 +35,7 @@ from starlette.applications import Starlette
 
 from custom_mcp.config import Settings
 from custom_mcp.main import create_app
-from custom_mcp.storage.redis_client import AsyncRedis, SyncRedis
+from custom_mcp.storage.state import AsyncStateStore, StateStore
 from mcp import ClientSession
 from tests.helpers import TEST_BASE_URL, TEST_SECRET, build_env, build_plugin_zip
 
@@ -230,8 +230,8 @@ async def _connect(
     )
 
 
-async def _secret_keys(redis_async: AsyncRedis, slug: str = SLUG) -> list[str]:
-    return [key async for key in redis_async.scan_iter(match=f"plugin:{slug}:secret:*")]
+async def _secret_keys(state_async: AsyncStateStore, slug: str = SLUG) -> list[str]:
+    return [key async for key in state_async.scan_iter(match=f"plugin:{slug}:secret:*")]
 
 
 # --- still-valid behaviour --------------------------------------------------
@@ -240,7 +240,7 @@ async def _secret_keys(redis_async: AsyncRedis, slug: str = SLUG) -> list[str]:
 async def test_normal_connect_then_disconnect_swaps_and_wipes(
     plugin_client: httpx.AsyncClient,
     app: Starlette,
-    redis_async: AsyncRedis,
+    state_async: AsyncStateStore,
 ) -> None:
     assert (await _import_plugin(plugin_client)).status_code == 201
     module = _module()
@@ -261,10 +261,10 @@ async def test_normal_connect_then_disconnect_swaps_and_wipes(
     # The hook ran *after* the core stored the credential, and its own derived
     # write landed while the generation was still live.
     assert module.KEY_AT_HOOK == ["match"]
-    assert await redis_async.get(
+    assert await state_async.get(
         f"plugin:{SLUG}:secret:core.api_key"
     ) == json.dumps(API_KEY)
-    assert await redis_async.get(f"plugin:{SLUG}:secret:derived") == json.dumps(
+    assert await state_async.get(f"plugin:{SLUG}:secret:derived") == json.dumps(
         API_KEY
     )
 
@@ -280,12 +280,12 @@ async def test_normal_connect_then_disconnect_swaps_and_wipes(
     assert body["status"] == "not_connected"
     assert [tool["name"] for tool in body["tools"]] == ["whoami"]
 
-    meta = json.loads(await redis_async.get(META_KEY) or "{}")
+    meta = json.loads(await state_async.get(META_KEY) or "{}")
     assert meta["auth_mode"] is None
     assert meta["status"] == "not_connected"
 
     assert module.DISCONNECTED == [True]
-    assert await _secret_keys(redis_async) == []
+    assert await _secret_keys(state_async) == []
     assert await _wire_tool_names(app) == {"whoami"}
     assert API_KEY not in response.text
 
@@ -294,24 +294,24 @@ async def test_normal_connect_then_disconnect_swaps_and_wipes(
 
 
 async def test_whitespace_only_api_key_is_rejected(
-    plugin_client: httpx.AsyncClient, redis_async: AsyncRedis
+    plugin_client: httpx.AsyncClient, state_async: AsyncStateStore
 ) -> None:
     assert (await _import_plugin(plugin_client)).status_code == 201
     response = await _connect(plugin_client, api_key="   ")
     assert response.status_code == 422
     assert response.json()["error"]["code"] == "invalid_request"
-    assert await redis_async.get(f"plugin:{SLUG}:secret:core.api_key") is None
-    assert await _secret_keys(redis_async) == []
+    assert await state_async.get(f"plugin:{SLUG}:secret:core.api_key") is None
+    assert await _secret_keys(state_async) == []
 
 
 async def test_api_key_is_stored_exactly_not_trimmed(
-    plugin_client: httpx.AsyncClient, redis_async: AsyncRedis
+    plugin_client: httpx.AsyncClient, state_async: AsyncStateStore
 ) -> None:
     assert (await _import_plugin(plugin_client)).status_code == 201
     exact = "  padded-key-123456  "
     response = await _connect(plugin_client, api_key=exact)
     assert response.status_code == 200
-    assert await redis_async.get(
+    assert await state_async.get(
         f"plugin:{SLUG}:secret:core.api_key"
     ) == json.dumps(exact)
 
@@ -357,7 +357,7 @@ async def test_key_bearing_tool_description_is_redacted(
 async def test_inflight_gated_failure_is_redacted_after_disconnect(
     plugin_client: httpx.AsyncClient,
     app: Starlette,
-    redis_async: AsyncRedis,
+    state_async: AsyncStateStore,
     json_logs: Any,
 ) -> None:
     assert (await _import_plugin(plugin_client)).status_code == 201
@@ -379,7 +379,7 @@ async def test_inflight_gated_failure_is_redacted_after_disconnect(
         wiped = False
         for _ in range(500):
             await asyncio.sleep(0.01)
-            if await redis_async.get(f"plugin:{SLUG}:secret:core.api_key") is None:
+            if await state_async.get(f"plugin:{SLUG}:secret:core.api_key") is None:
                 wiped = True
                 break
         assert wiped
@@ -405,7 +405,7 @@ async def test_inflight_gated_failure_is_redacted_after_disconnect(
     assert API_KEY not in json.dumps(json_logs.payloads())
 
     # The late worker recreated no secret.
-    assert await _secret_keys(redis_async) == []
+    assert await _secret_keys(state_async) == []
 
 
 # --- Finding 2: timed-out key hook's leaked worker is contained -------------
@@ -417,15 +417,15 @@ async def test_inflight_gated_failure_is_redacted_after_disconnect(
 async def test_timed_out_key_hook_late_worker_is_contained(
     call_timeout: int | None,
     tmp_path: Any,
-    redis_async: AsyncRedis,
-    redis_sync: SyncRedis,
+    state_async: AsyncStateStore,
+    state_sync: StateStore,
     json_logs: Any,
 ) -> None:
     env: dict[str, str] = {"DATA_DIR": str(tmp_path / "data")}
     if call_timeout is not None:
         env["PLUGIN_CALL_TIMEOUT_SECONDS"] = str(call_timeout)
     settings = Settings.from_env(build_env(**env))
-    app = create_app(settings=settings, redis_async=redis_async, redis_sync=redis_sync)
+    app = create_app(settings=settings, state_async=state_async, state_sync=state_sync)
 
     async with _running(app) as client:
         assert (await _import_plugin(client)).status_code == 201
@@ -447,21 +447,21 @@ async def test_timed_out_key_hook_late_worker_is_contained(
         )
         assert disconnect_response.status_code == 200
         assert disconnect_response.json()["auth_mode"] is None
-        meta = json.loads(await redis_async.get(META_KEY) or "{}")
+        meta = json.loads(await state_async.get(META_KEY) or "{}")
         assert meta["auth_mode"] is None
         assert meta["status"] == "not_connected"
-        assert await _secret_keys(redis_async) == []
+        assert await _secret_keys(state_async) == []
 
         # Release the leaked worker: its writes and logs must be no-ops.
         module.HOOK_RELEASE.set()
         await asyncio.to_thread(module.HOOK_DONE.wait, 5)
 
-        assert await _secret_keys(redis_async) == []
+        assert await _secret_keys(state_async) == []
         persisted = json.dumps(await app.state.plugin_manager.logs(SLUG))
         assert API_KEY not in persisted
         assert API_KEY not in json.dumps(json_logs.payloads())
 
-        meta = json.loads(await redis_async.get(META_KEY) or "{}")
+        meta = json.loads(await state_async.get(META_KEY) or "{}")
         assert meta["auth_mode"] is None
         assert meta["status"] == "not_connected"
 

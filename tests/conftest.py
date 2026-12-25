@@ -1,4 +1,4 @@
-"""Shared fixtures: paired fake Redis clients, settings, app and HTTP client."""
+"""Shared fixtures: temporary-directory SQLite state store, settings and app."""
 
 from __future__ import annotations
 
@@ -6,10 +6,7 @@ import io
 import logging
 from collections.abc import AsyncIterator, Iterator
 from pathlib import Path
-from typing import cast
 
-import fakeredis
-import fakeredis.aioredis
 import httpx
 import pytest
 import pytest_asyncio
@@ -19,7 +16,7 @@ from custom_mcp.auth.sessions import SessionService
 from custom_mcp.config import Settings
 from custom_mcp.logging import JsonFormatter
 from custom_mcp.main import create_app
-from custom_mcp.storage.redis_client import AsyncRedis, SyncRedis
+from custom_mcp.storage.state import AsyncStateStore, StateStore, create_state_store
 from tests.helpers import TEST_SECRET, JsonLogCapture, build_env
 
 
@@ -29,35 +26,35 @@ def settings(tmp_path: Path) -> Settings:
 
 
 @pytest.fixture
-def fake_server() -> fakeredis.FakeServer:
-    """A single in-process Redis server shared by a sync and an async client."""
-    return fakeredis.FakeServer()
+def state_sync(settings: Settings) -> Iterator[StateStore]:
+    store = create_state_store(
+        settings.DATA_DIR,
+        master_key=settings.CREDENTIALS_MASTER_KEY,
+        result_max_bytes=settings.RESULT_TOTAL_MAX_MB * 1024 * 1024,
+    )
+    try:
+        yield store
+    finally:
+        store.close()
 
 
 @pytest.fixture
-def redis_async(fake_server: fakeredis.FakeServer) -> AsyncRedis:
-    client = fakeredis.aioredis.FakeRedis(server=fake_server, decode_responses=True)
-    return cast("AsyncRedis", client)
+def state_async(state_sync: StateStore) -> AsyncStateStore:
+    return AsyncStateStore(state_sync)
 
 
 @pytest.fixture
-def redis_sync(fake_server: fakeredis.FakeServer) -> SyncRedis:
-    client = fakeredis.FakeRedis(server=fake_server, decode_responses=True)
-    return cast("SyncRedis", client)
-
-
-@pytest.fixture
-def sessions(settings: Settings, redis_async: AsyncRedis) -> SessionService:
+def sessions(settings: Settings, state_async: AsyncStateStore) -> SessionService:
     return SessionService(
-        redis_async,
+        state_async,
         ttl_seconds=settings.session_ttl_seconds,
         cookie_secure=settings.COOKIE_SECURE,
     )
 
 
 @pytest.fixture
-def app(settings: Settings, redis_async: AsyncRedis, redis_sync: SyncRedis) -> Starlette:
-    return create_app(settings=settings, redis_async=redis_async, redis_sync=redis_sync)
+def app(settings: Settings, state_async: AsyncStateStore, state_sync: StateStore) -> Starlette:
+    return create_app(settings=settings, state_async=state_async, state_sync=state_sync)
 
 
 @pytest_asyncio.fixture

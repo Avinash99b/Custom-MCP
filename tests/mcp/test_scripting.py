@@ -7,7 +7,7 @@ from typing import Any, cast
 
 import pytest
 
-from custom_mcp.mcp.results import RESULT_KEY_PREFIX, RedisResultStore
+from custom_mcp.mcp.results import RESULT_KEY_PREFIX, StateResultStore
 from custom_mcp.mcp.router import MCPRouter
 from custom_mcp.mcp.scripting import (
     DispatchError,
@@ -17,7 +17,7 @@ from custom_mcp.mcp.scripting import (
 )
 from custom_mcp.plugins.host import PluginCallError, PluginHost
 from custom_mcp.plugins.runtime import PluginRuntime
-from custom_mcp.storage.redis_client import AsyncRedis
+from custom_mcp.storage.state import AsyncStateStore
 from mcp_plugin_sdk import Tool, ToolResult
 from tests.mcp.test_multiplexer import (
     ECHO_SCHEMA,
@@ -31,17 +31,17 @@ from tests.mcp.test_multiplexer import (
 )
 
 
-def _store(redis_async: AsyncRedis, **kwargs: Any) -> RedisResultStore:
-    return RedisResultStore(redis_async, **kwargs)
+def _store(state_async: AsyncStateStore, **kwargs: Any) -> StateResultStore:
+    return StateResultStore(state_async, **kwargs)
 
 
 async def _script(session: Any, script: str, save: bool = False) -> Any:
     return await session.call_tool("run_script", {"script": script, "save": save})
 
 
-async def test_sequential_chaining_and_logs(redis_async: AsyncRedis) -> None:
+async def test_sequential_chaining_and_logs(state_async: AsyncStateStore) -> None:
     host = _StubHost()
-    router = MCPRouter(cast("PluginHost", host), results=_store(redis_async))
+    router = MCPRouter(cast("PluginHost", host), results=_store(state_async))
     await _mount_echo(router)
     app = _app(router)
     async with _wire(app, "/mcp/") as session:
@@ -67,9 +67,9 @@ async def test_sequential_chaining_and_logs(redis_async: AsyncRedis) -> None:
     ]
 
 
-async def test_loop_and_promise_all(redis_async: AsyncRedis) -> None:
+async def test_loop_and_promise_all(state_async: AsyncStateStore) -> None:
     host = _StubHost()
-    router = MCPRouter(cast("PluginHost", host), results=_store(redis_async))
+    router = MCPRouter(cast("PluginHost", host), results=_store(state_async))
     await _mount_echo(router)
     app = _app(router)
     async with _wire(app, "/mcp/") as session:
@@ -100,10 +100,10 @@ async def test_loop_and_promise_all(redis_async: AsyncRedis) -> None:
     assert parallel.structuredContent["calls"] == 3
 
 
-async def test_try_catch_tool_error(redis_async: AsyncRedis) -> None:
+async def test_try_catch_tool_error(state_async: AsyncStateStore) -> None:
     host = _StubHost()
     host.failure = PluginCallError("timeout", "upstream timed out")
-    router = MCPRouter(cast("PluginHost", host), results=_store(redis_async))
+    router = MCPRouter(cast("PluginHost", host), results=_store(state_async))
     await _mount_echo(router)
     app = _app(router)
     async with _wire(app, "/mcp/") as session:
@@ -129,11 +129,11 @@ async def test_try_catch_tool_error(redis_async: AsyncRedis) -> None:
 
 
 async def test_uncaught_failure_reports_calls_logs_and_line(
-    redis_async: AsyncRedis,
+    state_async: AsyncStateStore,
 ) -> None:
     host = _StubHost()
     host.failure = PluginCallError("exception", "boom")
-    router = MCPRouter(cast("PluginHost", host), results=_store(redis_async))
+    router = MCPRouter(cast("PluginHost", host), results=_store(state_async))
     await _mount_echo(router)
     app = _app(router)
     async with _wire(app, "/mcp/") as session:
@@ -149,9 +149,9 @@ async def test_uncaught_failure_reports_calls_logs_and_line(
     assert '{"name": "alpha.echo", "ok": false}' in text
 
 
-async def test_save_and_ref_across_requests(redis_async: AsyncRedis) -> None:
+async def test_save_and_ref_across_requests(state_async: AsyncStateStore) -> None:
     host = _StubHost()
-    store = _store(redis_async)
+    store = _store(state_async)
     router = MCPRouter(cast("PluginHost", host), results=store)
     await _mount_echo(router)
     app = _app(router)
@@ -167,7 +167,7 @@ async def test_save_and_ref_across_requests(redis_async: AsyncRedis) -> None:
         assert result_id.startswith("res_")
         assert "stored-value" in saved_payload["preview"]
         assert "value" not in saved_payload
-        assert await redis_async.ttl(RESULT_KEY_PREFIX + result_id) > 0
+        assert await state_async.ttl(RESULT_KEY_PREFIX + result_id) > 0
 
         used = await session.call_tool(
             "call_tool",
@@ -202,10 +202,10 @@ async def test_save_and_ref_across_requests(redis_async: AsyncRedis) -> None:
 
 
 async def test_save_result_get_result_and_expired_ref(
-    redis_async: AsyncRedis,
+    state_async: AsyncStateStore,
 ) -> None:
     host = _StubHost()
-    store = _store(redis_async)
+    store = _store(state_async)
     router = MCPRouter(cast("PluginHost", host), results=store)
     await _mount_echo(router)
     app = _app(router)
@@ -221,7 +221,7 @@ async def test_save_result_get_result_and_expired_ref(
         saved = await _script(session, "return 123;", save=True)
         assert saved.structuredContent is not None
         result_id = saved.structuredContent["result_id"]
-        await redis_async.delete(RESULT_KEY_PREFIX + result_id)
+        await state_async.delete(RESULT_KEY_PREFIX + result_id)
         bad = await session.call_tool(
             "call_tool",
             {
@@ -235,7 +235,7 @@ async def test_save_result_get_result_and_expired_ref(
 
 
 async def test_opted_out_plugin_unreachable_from_script(
-    redis_async: AsyncRedis,
+    state_async: AsyncStateStore,
 ) -> None:
     async def enabled(slug: str) -> bool:
         return slug != "beta"
@@ -244,7 +244,7 @@ async def test_opted_out_plugin_unreachable_from_script(
     router = MCPRouter(
         cast("PluginHost", host),
         multiplex_enabled=enabled,
-        results=_store(redis_async),
+        results=_store(state_async),
     )
     await _mount_echo(router, "alpha")
     await router.mount(
@@ -296,9 +296,9 @@ class _GenHost:
         )
 
 
-async def test_plugin_reload_during_script(redis_async: AsyncRedis) -> None:
+async def test_plugin_reload_during_script(state_async: AsyncStateStore) -> None:
     host = _GenHost()
-    router = MCPRouter(cast("PluginHost", host), results=_store(redis_async))
+    router = MCPRouter(cast("PluginHost", host), results=_store(state_async))
     old = _runtime(
         [Tool(name="echo", description="", input_schema=ECHO_SCHEMA)],
         slug="alpha",

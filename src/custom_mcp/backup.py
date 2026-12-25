@@ -15,7 +15,7 @@ and an archive declaring ``encrypted: true`` is rejected on restore.
 Restore is two phase. Phase A (:func:`validate_archive`) validates the complete
 outer archive -- ``backup.json``, every listed package (through
 :func:`~custom_mcp.plugins.packaging.validate_package`) and every JSON key/value
-schema -- without touching live disk or Redis. Phase B
+schema -- without touching live disk or state storage. Phase B
 (:meth:`RestoreService.restore`) then applies each plugin independently using the
 manager's install/remove/connect operations (each serialized on the plugin's
 lifecycle lock): ``skip`` an existing plugin or wipe and reinstall it
@@ -34,7 +34,7 @@ import os
 import tempfile
 import zipfile
 import zlib
-from collections.abc import Iterable, Sequence
+from collections.abc import Callable, Iterable, Sequence
 from dataclasses import dataclass
 from datetime import UTC, datetime
 from typing import Any
@@ -56,19 +56,19 @@ from custom_mcp.plugins.packaging import (
 from custom_mcp.storage.manager import (
     DATA_NAMESPACE,
     KEY_PATTERN,
-    SECRET_NAMESPACE,
     InvalidValueError,
     StorageDecodeError,
     StorageManager,
     decode_value,
     encode_value,
 )
-from custom_mcp.storage.redis_client import SyncRedis
+from custom_mcp.storage.state import DEFAULT_ACCOUNT, StateStore
 
 logger = get_logger("backup")
 
-#: The only backup format version this core understands.
-FORMAT_VERSION = 1
+#: The current backup format version (v1 plaintext archives are still accepted).
+FORMAT_VERSION = 2
+LEGACY_FORMAT_VERSION = 1
 #: Name of the archive's top-level descriptor.
 BACKUP_FILENAME = "backup.json"
 #: Streaming chunk size for the response body.
@@ -108,6 +108,18 @@ class _Snapshot:
     version: str
     auth_mode: str | None
     package_bytes: bytes
+    accounts: tuple[ArchiveAccount, ...]
+
+
+@dataclass(frozen=True, slots=True)
+class ArchiveAccount:
+    """One account captured in a backup archive."""
+
+    id: str
+    label: str
+    note: str
+    auth_mode: str | None
+    status: str
     data: dict[str, Any]
     secrets: dict[str, Any]
 
@@ -122,6 +134,8 @@ class ArchivePlugin:
     package_bytes: bytes
     data: dict[str, Any]
     secrets: dict[str, Any]
+    accounts: tuple[ArchiveAccount, ...] = ()
+    encrypted: bool = False
 
 
 @dataclass(frozen=True, slots=True)
@@ -209,15 +223,27 @@ def _load_flat_object(raw: bytes, name: str) -> dict[str, Any]:
     return result
 
 
-def _parse_backup_descriptor(raw: bytes) -> list[dict[str, Any]]:
+def _parse_backup_descriptor(raw: bytes) -> dict[str, Any]:
     descriptor = _load_json_object(raw, BACKUP_FILENAME)
-    if descriptor.get("format_version") != FORMAT_VERSION:
+    version = descriptor.get("format_version")
+    if version not in (LEGACY_FORMAT_VERSION, FORMAT_VERSION):
         raise InvalidBackupError("The backup format version is not supported.")
     encrypted = descriptor.get("encrypted")
-    if encrypted is True:
-        raise InvalidBackupError("Encrypted backups are not supported.")
-    if encrypted is not False:
-        raise InvalidBackupError(f"{BACKUP_FILENAME} is missing the encryption marker.")
+    if version == LEGACY_FORMAT_VERSION:
+        if encrypted is True:
+            raise InvalidBackupError("Encrypted backups are not supported.")
+        if encrypted is not False:
+            raise InvalidBackupError(
+                f"{BACKUP_FILENAME} is missing the encryption marker."
+            )
+    else:
+        if encrypted is not True:
+            raise InvalidBackupError(
+                f"{BACKUP_FILENAME} is missing the encryption marker."
+            )
+        check = descriptor.get("check_value")
+        if not isinstance(check, str) or not check:
+            raise InvalidBackupError("The backup is missing its key check value.")
     plugins = descriptor.get("plugins")
     if not isinstance(plugins, list):
         raise InvalidBackupError(f"{BACKUP_FILENAME} has an invalid plugin list.")
@@ -226,19 +252,37 @@ def _parse_backup_descriptor(raw: bytes) -> list[dict[str, Any]]:
         if not isinstance(entry, dict):
             raise InvalidBackupError(f"{BACKUP_FILENAME} has an invalid plugin entry.")
         slug = entry.get("slug")
-        version = entry.get("version")
+        version_value = entry.get("version")
         has_secrets = entry.get("has_secrets")
         if not is_valid_slug(slug):
             raise InvalidBackupError(f"{BACKUP_FILENAME} has an invalid plugin slug.")
         assert isinstance(slug, str)
-        if not isinstance(version, str) or not version:
+        if not isinstance(version_value, str) or not version_value:
             raise InvalidBackupError(f"{BACKUP_FILENAME} has an invalid plugin version.")
         if not isinstance(has_secrets, bool):
             raise InvalidBackupError(f"{BACKUP_FILENAME} has an invalid plugin entry.")
         if slug in seen:
             raise InvalidBackupError(f"{BACKUP_FILENAME} contains a duplicate plugin.")
         seen.add(slug)
-    return plugins
+        if version == FORMAT_VERSION:
+            accounts = entry.get("accounts")
+            if not isinstance(accounts, list) or not accounts:
+                raise InvalidBackupError(
+                    f"{BACKUP_FILENAME} has invalid account metadata."
+                )
+            seen_accounts: set[str] = set()
+            for account in accounts:
+                if not isinstance(account, dict):
+                    raise InvalidBackupError(
+                        f"{BACKUP_FILENAME} has invalid account metadata."
+                    )
+                aid = account.get("id")
+                if not isinstance(aid, str) or not aid or aid in seen_accounts:
+                    raise InvalidBackupError(
+                        f"{BACKUP_FILENAME} has invalid account metadata."
+                    )
+                seen_accounts.add(aid)
+    return descriptor
 
 
 def _read_entry(archive: zipfile.ZipFile, name: str, slug: str) -> bytes:
@@ -265,7 +309,10 @@ _CORRUPT_ENTRY_ERRORS = (
 
 
 def _validate_members(
-    archive: zipfile.ZipFile, descriptor: list[dict[str, Any]]
+    archive: zipfile.ZipFile,
+    descriptor: list[dict[str, Any]],
+    *,
+    format_version: int | None = None,
 ) -> None:
     """Verify every outer member before any parsing: no duplicates, no unexpected
     entries, and a clean CRC/decompress for each (so a corrupt trailing entry can
@@ -278,6 +325,11 @@ def _validate_members(
         slug = entry["slug"]
         for leaf in ("plugin.zip", "data.json", "secrets.json", "meta.json"):
             allowed.add(f"plugins/{slug}/{leaf}")
+        if format_version == FORMAT_VERSION:
+            for account in entry.get("accounts", []):
+                aid = account["id"]
+                for leaf in ("data.json", "secrets.json"):
+                    allowed.add(f"plugins/{slug}/accounts/{aid}/{leaf}")
     for name in names:
         if name not in allowed:
             raise InvalidBackupError("The backup contains an unexpected entry.")
@@ -291,19 +343,16 @@ def _read_plugin(
     archive: zipfile.ZipFile,
     entry: dict[str, Any],
     *,
+    format_version: int,
     max_plugin_zip_bytes: int,
     core_version: str,
+    verify_check: Callable[[str], bool] | None,
+    verify_secret: Callable[[str, str, str, str], bool] | None,
 ) -> ArchivePlugin:
     slug = entry["slug"]
     assert isinstance(slug, str)
     base = f"plugins/{slug}"
     package_bytes = _read_entry(archive, f"{base}/plugin.zip", slug)
-    data = _load_flat_object(
-        _read_entry(archive, f"{base}/data.json", slug), f"{base}/data.json"
-    )
-    secrets = _load_flat_object(
-        _read_entry(archive, f"{base}/secrets.json", slug), f"{base}/secrets.json"
-    )
     try:
         validated = validate_package(
             package_bytes,
@@ -330,14 +379,89 @@ def _read_plugin(
         raise InvalidBackupError(f"The backup metadata for {slug!r} is invalid.")
     if version != entry.get("version") or version != validated.manifest.version:
         raise InvalidBackupError(f"The backup version for {slug!r} is inconsistent.")
-
+    if format_version == LEGACY_FORMAT_VERSION:
+        data = _load_flat_object(
+            _read_entry(archive, f"{base}/data.json", slug), f"{base}/data.json"
+        )
+        secrets = _load_flat_object(
+            _read_entry(archive, f"{base}/secrets.json", slug), f"{base}/secrets.json"
+        )
+        default_account = ArchiveAccount(
+            id=DEFAULT_ACCOUNT,
+            label="Default",
+            note="",
+            auth_mode=auth_mode,
+            status="not_connected",
+            data=data,
+            secrets=secrets,
+        )
+        return ArchivePlugin(
+            slug=slug,
+            version=version,
+            auth_mode=auth_mode,
+            package_bytes=package_bytes,
+            data=data,
+            secrets=secrets,
+            accounts=(default_account,),
+            encrypted=False,
+        )
+    accounts: list[ArchiveAccount] = []
+    for item in entry.get("accounts", []):
+        aid = item.get("id")
+        if not isinstance(aid, str) or not aid:
+            raise InvalidBackupError(f"The backup account metadata for {slug!r} is invalid.")
+        label = item.get("label")
+        note = item.get("note", "")
+        acct_mode = item.get("auth_mode")
+        acct_status = item.get("status", "not_connected")
+        if not isinstance(label, str) or not isinstance(note, str):
+            raise InvalidBackupError(f"The backup account metadata for {slug!r} is invalid.")
+        if acct_mode is not None and not isinstance(acct_mode, str):
+            raise InvalidBackupError(f"The backup account metadata for {slug!r} is invalid.")
+        if not isinstance(acct_status, str):
+            raise InvalidBackupError(f"The backup account metadata for {slug!r} is invalid.")
+        acct_data = _load_flat_object(
+            _read_entry(archive, f"{base}/accounts/{aid}/data.json", slug),
+            f"{base}/accounts/{aid}/data.json",
+        )
+        raw_secrets = _load_flat_object(
+            _read_entry(archive, f"{base}/accounts/{aid}/secrets.json", slug),
+            f"{base}/accounts/{aid}/secrets.json",
+        )
+        encrypted_secrets: dict[str, str] = {}
+        for key, token in raw_secrets.items():
+            if not isinstance(token, str):
+                raise InvalidBackupError(
+                    f"The backup secrets for {slug!r} are invalid."
+                )
+            if verify_secret is not None and not verify_secret(slug, aid, key, token):
+                raise InvalidBackupError(
+                    "The backup secrets cannot be decrypted with this master key."
+                )
+            encrypted_secrets[key] = token
+        accounts.append(
+            ArchiveAccount(
+                id=aid,
+                label=label,
+                note=note,
+                auth_mode=acct_mode,
+                status=acct_status,
+                data=acct_data,
+                secrets=encrypted_secrets,
+            )
+        )
+    default_account = next(
+        (a for a in accounts if a.id == DEFAULT_ACCOUNT), accounts[0]
+    )
     return ArchivePlugin(
         slug=slug,
         version=version,
         auth_mode=auth_mode,
         package_bytes=package_bytes,
-        data=data,
-        secrets=secrets,
+        data=default_account.data,
+        secrets=default_account.secrets,
+        accounts=tuple(accounts),
+        encrypted=True,
     )
 
 
@@ -346,13 +470,10 @@ def validate_archive(
     *,
     max_plugin_zip_bytes: int,
     core_version: str,
+    verify_check: Callable[[str], bool] | None = None,
+    verify_secret: Callable[[str, str, str, str], bool] | None = None,
 ) -> tuple[ArchivePlugin, ...]:
-    """Validate a complete backup archive without modifying any live state.
-
-    Raises :class:`InvalidBackupError` for any defect (not a ZIP, bad
-    ``backup.json``, ``encrypted: true``, a missing/invalid package, JSON or
-    storage-schema violation). The returned plugins preserve archive order.
-    """
+    """Validate a complete backup archive without modifying any live state."""
     if not data:
         raise InvalidBackupError("The backup file is empty.")
     try:
@@ -366,20 +487,33 @@ def validate_archive(
     ) as exc:
         raise InvalidBackupError("The backup is not a valid ZIP archive.") from exc
     with archive:
-        descriptor = _parse_backup_descriptor(
-            _read_entry(archive, BACKUP_FILENAME, BACKUP_FILENAME)
+        descriptor = _load_json_object(
+            _read_entry(archive, BACKUP_FILENAME, BACKUP_FILENAME),
+            BACKUP_FILENAME,
         )
-        # Validate the *complete* archive before parsing anything: every member
-        # must be expected, unique and integrity-clean.
-        _validate_members(archive, descriptor)
+        _parse_backup_descriptor(_read_entry(archive, BACKUP_FILENAME, BACKUP_FILENAME))
+        format_version = descriptor.get("format_version")
+        if format_version == FORMAT_VERSION:
+            check = descriptor.get("check_value")
+            if not isinstance(check, str) or verify_check is None or not verify_check(check):
+                raise InvalidBackupError(
+                    "The backup was created with a different master key."
+                )
+        plugin_descriptors = descriptor["plugins"]
+        if not isinstance(format_version, int):
+            raise InvalidBackupError("The backup format version is not supported.")
+        _validate_members(archive, plugin_descriptors, format_version=format_version)
         plugins = tuple(
             _read_plugin(
                 archive,
                 entry,
+                format_version=format_version,
                 max_plugin_zip_bytes=max_plugin_zip_bytes,
                 core_version=core_version,
+                verify_check=verify_check,
+                verify_secret=verify_secret,
             )
-            for entry in descriptor
+            for entry in plugin_descriptors
         )
     return plugins
 
@@ -396,22 +530,16 @@ def _dump_object(values: dict[str, Any]) -> str:
 class BackupService:
     """Build a streamed backup archive from the live plugin registry."""
 
-    def __init__(self, manager: PluginManager, redis_sync: SyncRedis) -> None:
+    def __init__(self, manager: PluginManager, state_sync: StateStore) -> None:
         self._manager = manager
-        self._redis = redis_sync
+        self._state = state_sync
 
     async def build(
         self, slugs: Iterable[str] | None = None
     ) -> tempfile.SpooledTemporaryFile[bytes]:
-        """Snapshot the selected plugins and return a seeked archive stream.
-
-        ``None`` selects every installed plugin. An unknown or invalid requested
-        slug raises :class:`UnknownPluginError` without producing an archive.
-        """
         selected = self._select(slugs)
         snapshots = [await self._snapshot(slug) for slug in selected]
-
-        # The returned spool is owned (and closed) by the streaming caller.
+        check_value = await asyncio.to_thread(self._state.create_backup_check)
         spool = tempfile.SpooledTemporaryFile(  # noqa: SIM115
             max_size=_SPOOL_MAX_BYTES, mode="w+b"
         )
@@ -424,12 +552,25 @@ class BackupService:
                             "format_version": FORMAT_VERSION,
                             "created_at": _utc_now(),
                             "core_version": self._manager.core_version,
-                            "encrypted": False,
+                            "encrypted": True,
+                            "check_value": check_value,
                             "plugins": [
                                 {
                                     "slug": snapshot.slug,
                                     "version": snapshot.version,
-                                    "has_secrets": bool(snapshot.secrets),
+                                    "has_secrets": any(
+                                        account.secrets for account in snapshot.accounts
+                                    ),
+                                    "accounts": [
+                                        {
+                                            "id": account.id,
+                                            "label": account.label,
+                                            "note": account.note,
+                                            "auth_mode": account.auth_mode,
+                                            "status": account.status,
+                                        }
+                                        for account in snapshot.accounts
+                                    ],
                                 }
                                 for snapshot in snapshots
                             ],
@@ -440,10 +581,6 @@ class BackupService:
                 for snapshot in snapshots:
                     base = f"plugins/{snapshot.slug}"
                     archive.writestr(f"{base}/plugin.zip", snapshot.package_bytes)
-                    archive.writestr(f"{base}/data.json", _dump_object(snapshot.data))
-                    archive.writestr(
-                        f"{base}/secrets.json", _dump_object(snapshot.secrets)
-                    )
                     archive.writestr(
                         f"{base}/meta.json",
                         json.dumps(
@@ -454,6 +591,15 @@ class BackupService:
                             separators=(",", ":"),
                         ),
                     )
+                    for account in snapshot.accounts:
+                        account_base = f"{base}/accounts/{account.id}"
+                        archive.writestr(
+                            f"{account_base}/data.json", _dump_object(account.data)
+                        )
+                        archive.writestr(
+                            f"{account_base}/secrets.json",
+                            _dump_object(account.secrets),
+                        )
         except BaseException:
             spool.close()
             raise
@@ -486,7 +632,7 @@ class BackupService:
                 if isinstance(manifest, dict):
                     version = manifest.get("version")
                 auth_mode = detail.get("auth_mode")
-            data, secrets = await asyncio.to_thread(self._snapshot_state, slug)
+            accounts = await asyncio.to_thread(self._snapshot_accounts, slug, auth_mode)
         if not isinstance(version, str) or not version:
             raise BackupError(f"plugin {slug!r} has no installed version to back up")
         return _Snapshot(
@@ -494,40 +640,57 @@ class BackupService:
             version=version,
             auth_mode=auth_mode if isinstance(auth_mode, str) else None,
             package_bytes=package_bytes,
-            data=data,
-            secrets=secrets,
+            accounts=accounts,
         )
 
-    def _snapshot_state(self, slug: str) -> tuple[dict[str, Any], dict[str, Any]]:
-        return (
-            self._snapshot_namespace(slug, DATA_NAMESPACE),
-            self._snapshot_namespace(slug, SECRET_NAMESPACE),
-        )
-
-    def _snapshot_namespace(self, slug: str, namespace: str) -> dict[str, Any]:
-        """Return non-expiring decoded values for one slug namespace."""
-        prefix = f"plugin:{slug}:{namespace}:"
-        values: dict[str, Any] = {}
-        for full in self._redis.scan_iter(match=prefix + "*"):
-            if not full.startswith(prefix):
-                continue
-            raw = self._redis.get(full)
-            if raw is None:
-                continue
-            pttl = self._redis.pttl(full)
-            if pttl == -2:
-                # The key expired between the read and the TTL probe.
-                continue
-            if pttl > -1:
-                # A live TTL makes the key transient and therefore excluded.
-                continue
-            try:
-                values[full[len(prefix) :]] = decode_value(raw)
-            except StorageDecodeError as exc:
-                raise BackupError(
-                    "plugin data could not be serialized for backup"
-                ) from exc
-        return values
+    def _snapshot_accounts(
+        self, slug: str, default_auth_mode: Any
+    ) -> tuple[ArchiveAccount, ...]:
+        rows = self._state.list_accounts(slug)
+        accounts: list[ArchiveAccount] = []
+        for row in rows:
+            aid = str(row.get("id") or DEFAULT_ACCOUNT)
+            data_items = self._state.plugin_namespace_items(
+                slug, DATA_NAMESPACE, account_id=aid
+            )
+            data: dict[str, Any] = {}
+            for _acct, key, payload, expires in data_items:
+                if expires is not None:
+                    continue
+                try:
+                    data[key] = decode_value(payload)
+                except StorageDecodeError as exc:
+                    raise BackupError(
+                        "plugin data could not be serialized for backup"
+                    ) from exc
+            secrets = self._state.export_encrypted_secrets(slug, aid)
+            mode = row.get("auth_mode")
+            if aid == DEFAULT_ACCOUNT and not isinstance(mode, str):
+                mode = default_auth_mode if isinstance(default_auth_mode, str) else None
+            accounts.append(
+                ArchiveAccount(
+                    id=aid,
+                    label=str(row.get("label") or aid),
+                    note=str(row.get("note") or ""),
+                    auth_mode=mode if isinstance(mode, str) else None,
+                    status=str(row.get("status") or "not_connected"),
+                    data=data,
+                    secrets=secrets,
+                )
+            )
+        if not accounts:
+            accounts.append(
+                ArchiveAccount(
+                    id=DEFAULT_ACCOUNT,
+                    label="Default",
+                    note="",
+                    auth_mode=default_auth_mode if isinstance(default_auth_mode, str) else None,
+                    status="not_connected",
+                    data={},
+                    secrets={},
+                )
+            )
+        return tuple(accounts)
 
 
 # ---------------------------------------------------------------------------
@@ -562,10 +725,12 @@ class RestoreService:
         manager: PluginManager,
         storage: StorageManager,
         host: PluginHost,
+        state_sync: StateStore | None = None,
     ) -> None:
         self._manager = manager
         self._storage = storage
         self._host = host
+        self._state = state_sync if state_sync is not None else manager._state.sync
 
     async def restore(
         self,
@@ -574,25 +739,19 @@ class RestoreService:
         mode: str = "skip",
         slugs: Iterable[str] | None = None,
     ) -> RestoreReport:
-        """Validate ``data`` and apply the selected plugins.
-
-        Raises :class:`InvalidBackupError` (Phase A) before any mutation, or
-        :class:`UnknownPluginError` when a requested filter slug is not in the
-        archive. Per-plugin apply failures are reported, never raised.
-        """
         if mode not in _RESTORE_MODES:
             raise ValueError(f"unsupported restore mode: {mode!r}")
-        plugins = validate_archive(
+        plugins = await asyncio.to_thread(
+            validate_archive,
             data,
             max_plugin_zip_bytes=self._manager.max_plugin_zip_bytes,
             core_version=self._manager.core_version,
+            verify_check=self._state.verify_backup_check,
+            verify_secret=self._state.verify_encrypted_secret,
         )
         selected = self._select(plugins, slugs)
         results: list[RestoreResult] = []
         for plugin in selected:
-            # Hold the plugin's lifecycle lock (reentrant for this task) across the
-            # whole apply, so an ordinary import/connect/remove/reload of the same
-            # slug cannot interleave with the restore sequence.
             lock = await self._manager.lifecycle_lock(plugin.slug)
             async with lock:
                 results.append(await self._apply(plugin, mode))
@@ -619,23 +778,14 @@ class RestoreService:
         exists = await self._exists(slug)
         if mode == "skip" and exists:
             return RestoreResult(slug, "skipped", await self._status(slug))
-        # Capture the secrets the replacement constructor will read *before* it can
-        # rotate them, so a constructor-cached original stays redactable.
         pre_secrets = await self._manager.current_secret_strings(slug)
         try:
-            # Install without auto-connect so state and ``on_restore`` run before
-            # any connect. ``replace`` is transactional: a new package that fails
-            # to load restores the previous code instead of destroying a working
-            # plugin (and a failed restore therefore never loses the original).
             record = await self._manager.install(
                 plugin.package_bytes,
                 mode="replace" if exists else "reject",
                 auto_connect=False,
             )
         except asyncio.CancelledError:
-            # The install may have committed and then been cancelled during
-            # cleanup, leaving a live replacement runtime. Attach the captured
-            # originals before propagating so its cached secrets stay redactable.
             self._manager.retain_secrets(slug, pre_secrets)
             raise
         except (InvalidPluginError, PackageTooLargeError, ManifestError) as exc:
@@ -647,26 +797,19 @@ class RestoreService:
             return RestoreResult(
                 slug, "failed", await self._status(slug), "The plugin could not be restored."
             )
-
         if record.load_state == LOAD_FAILED:
             return RestoreResult(slug, "failed", await self._status(slug), _LOAD_FAILED_DETAIL)
 
-        # Retain the pre-constructor secrets (the replacement may have rotated
-        # them), then the current ones, so every later description refresh redacts
-        # both. Then restore the archived auth mode exactly.
         self._manager.retain_secrets(slug, pre_secrets)
         await self._manager.retain_current_secrets(slug)
         await self._manager.set_auth_mode(slug, plugin.auth_mode)
 
         worker = asyncio.ensure_future(
-            asyncio.to_thread(self._write_state, slug, plugin.data, plugin.secrets)
+            asyncio.to_thread(self._write_state, plugin)
         )
         try:
             await asyncio.shield(worker)
         except asyncio.CancelledError:
-            # Settle the started worker *while still holding the lifecycle lock*
-            # so it cannot write live state after the lock is released, then
-            # propagate the cancellation.
             await _settle_worker(worker)
             raise
         except Exception:
@@ -676,7 +819,7 @@ class RestoreService:
             return RestoreResult(
                 slug, "failed", await self._status(slug), "The plugin state could not be restored."
             )
-
+        await self._manager._refresh_accounts_view(slug, remount=False)
         await self._call_on_restore(slug)
         status, detail = await self._reconnect(slug, plugin)
         return RestoreResult(slug, "restored", status, detail)
@@ -695,30 +838,71 @@ class RestoreService:
         status = detail.get("status")
         return status if isinstance(status, str) else None
 
-    def _write_state(
-        self, slug: str, data: dict[str, Any], secrets: dict[str, Any]
-    ) -> None:
-        """Restore an exact data/secret snapshot with no TTL.
-
-        Each namespace is written from the backup and then any remaining key is
-        deleted, so a pre-existing key that is absent from the backup does not
-        survive (including reserved ``core.*`` secret keys). Restored values carry
-        no TTL because ``set`` is called without one.
-        """
-        for namespace, values in ((DATA_NAMESPACE, data), (SECRET_NAMESPACE, secrets)):
+    def _write_state(self, plugin: ArchivePlugin) -> None:
+        """Replace live state with the archive's accounts, data and secrets."""
+        slug = plugin.slug
+        self._state.plugin_delete_all(slug)
+        self._state.delete_oauth_states(slug)
+        self._state.delete_all_accounts(slug)
+        accounts = plugin.accounts or (
+            ArchiveAccount(
+                id=DEFAULT_ACCOUNT,
+                label="Default",
+                note="",
+                auth_mode=plugin.auth_mode,
+                status="not_connected",
+                data=plugin.data,
+                secrets=plugin.secrets,
+            ),
+        )
+        for account in accounts:
+            self._state.ensure_default_account(slug)
+            if account.id == DEFAULT_ACCOUNT:
+                self._state.update_account(
+                    slug,
+                    DEFAULT_ACCOUNT,
+                    label=account.label or "Default",
+                    note=account.note or "",
+                )
+            else:
+                self._state.create_account(
+                    slug,
+                    account.id,
+                    label=account.label or account.id,
+                    note=account.note or "",
+                    auth_mode=account.auth_mode,
+                )
             storage = self._storage.scoped(
+                slug, account_id=account.id, allow_reserved=True
+            )
+            for key, value in account.data.items():
+                storage.set(key, value)
+            secrets_storage = self._storage.scoped(
                 slug,
-                secret=(namespace == SECRET_NAMESPACE),
+                secret=True,
+                account_id=account.id,
                 allow_reserved=True,
             )
-            existing = set(storage.list_keys())
-            for key, value in values.items():
-                storage.set(key, value)
-            for key in existing - set(values):
-                storage.delete(key)
+            if plugin.encrypted:
+                for key, token in account.secrets.items():
+                    self._state.import_encrypted_secret(slug, account.id, key, token)
+            else:
+                for key, value in account.secrets.items():
+                    secrets_storage.set(key, value)
+            self._state.update_account_state(
+                slug,
+                account.id,
+                fields={
+                    "auth_mode": account.auth_mode,
+                    "status": account.status or "not_connected",
+                    "fail_count": 0,
+                    "transient_error_count": 0,
+                    "last_ping_at": None,
+                    "last_error": None,
+                },
+            )
 
     async def _call_on_restore(self, slug: str) -> None:
-        """Run the optional ``on_restore`` hook; a failure is logged, not raised."""
         runtime = self._manager.runtime_for(slug)
         if runtime is None or runtime.instance is None:
             return
@@ -736,36 +920,71 @@ class RestoreService:
                 "plugin_on_restore_failed", extra={"extra_fields": {"slug": slug}}
             )
 
-    async def _reconnect(self, slug: str, plugin: ArchivePlugin) -> tuple[str | None, str | None]:
-        """Reconnect with the stored auth mode and return ``(status, detail)``."""
+    async def _reconnect(
+        self, slug: str, plugin: ArchivePlugin
+    ) -> tuple[str | None, str | None]:
+        """Reconnect each restored account with its stored auth mode."""
         detail = await self._manager.detail(slug)
         methods = detail.get("auth_methods") if isinstance(detail, dict) else None
         supported = methods if isinstance(methods, list) else []
-        mode = plugin.auth_mode
-        credentials: dict[str, Any]
-        if mode is None:
-            if "none" not in supported:
-                # No stored mode and no ``none`` auth: leave it disconnected.
-                return await self._status(slug), None
-            mode = "none"
-            credentials = {}
-        else:
-            credentials = _credentials_for(mode, plugin.secrets)
-        try:
-            result = await self._manager.connect(slug, mode=mode, credentials=credentials)
-        except PluginConnectError as exc:
-            logger.warning(
-                "restore_reconnect_failed",
-                extra={"extra_fields": {"slug": slug, "message": exc.message}},
-            )
-            return await self._status(slug), _RECONNECT_FAILED
-        except Exception:
-            logger.warning(
-                "restore_reconnect_failed", extra={"extra_fields": {"slug": slug}}
-            )
-            return await self._status(slug), _RECONNECT_FAILED
-        status = result.get("status")
-        return (status if isinstance(status, str) else None), None
+        accounts = plugin.accounts or (
+            ArchiveAccount(
+                id=DEFAULT_ACCOUNT,
+                label="Default",
+                note="",
+                auth_mode=plugin.auth_mode,
+                status="not_connected",
+                data=plugin.data,
+                secrets=plugin.secrets,
+            ),
+        )
+        failure: str | None = None
+        default_status: str | None = None
+        for account in accounts:
+            mode = account.auth_mode
+            credentials: dict[str, Any]
+            if mode is None:
+                if account.id == DEFAULT_ACCOUNT and "none" in supported:
+                    mode = "none"
+                    credentials = {}
+                else:
+                    continue
+            else:
+                snapshot = await self._storage.snapshot(slug, account_id=account.id)
+                credentials = _credentials_for(mode, snapshot.secrets)
+            try:
+                result = await self._manager.connect(
+                    slug,
+                    mode=mode,
+                    credentials=credentials,
+                    account_id=account.id,
+                )
+            except PluginConnectError as exc:
+                logger.warning(
+                    "restore_reconnect_failed",
+                    extra={
+                        "extra_fields": {
+                            "slug": slug,
+                            "account": account.id,
+                            "message": exc.message,
+                        }
+                    },
+                )
+                failure = _RECONNECT_FAILED
+                continue
+            except Exception:
+                logger.warning(
+                    "restore_reconnect_failed",
+                    extra={"extra_fields": {"slug": slug, "account": account.id}},
+                )
+                failure = _RECONNECT_FAILED
+                continue
+            status_value = result.get("status")
+            if account.id == DEFAULT_ACCOUNT and isinstance(status_value, str):
+                default_status = status_value
+        if default_status is None:
+            default_status = await self._status(slug)
+        return default_status, failure
 
 
 def _safe_message(exc: BaseException) -> str:

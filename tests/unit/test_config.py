@@ -5,18 +5,17 @@ from __future__ import annotations
 import pytest
 
 from custom_mcp.config import ConfigError, Settings, get_settings
-from tests.helpers import TEST_BASE_URL, TEST_SECRET, build_env
+from tests.helpers import TEST_BASE_URL, TEST_MASTER_KEY, TEST_SECRET, build_env
 
 
 def test_valid_settings_from_env() -> None:
     settings = Settings.from_env(build_env())
     assert settings.MCP_SECRET == TEST_SECRET
     assert settings.BASE_URL == TEST_BASE_URL
-    assert settings.REDIS_URL == "redis://localhost:6379/0"
     assert settings.DATA_DIR == "./data"
     assert settings.HOST == "0.0.0.0"
     assert settings.PORT == 8000
-    assert settings.PING_INTERVAL_SECONDS == 60
+    assert settings.PING_INTERVAL_SECONDS == 900
     assert settings.PING_TIMEOUT_SECONDS == 10
     assert settings.PING_FAIL_THRESHOLD == 3
     assert settings.TOOL_TIMEOUT_SECONDS == 30
@@ -29,11 +28,16 @@ def test_valid_settings_from_env() -> None:
     assert settings.LOG_LEVEL == "INFO"
     assert settings.SCRIPT_TIMEOUT_SECONDS == 60
     assert settings.SCRIPT_CPU_SECONDS == 5
-    assert settings.SCRIPT_MEMORY_MB == 64
+    assert settings.SCRIPT_MEMORY_MB == 32
     assert settings.SCRIPT_MAX_CALLS == 100
-    assert settings.SCRIPT_MAX_CONCURRENT == 4
+    assert settings.SCRIPT_MAX_CONCURRENT == 1
     assert settings.RESULT_TTL_SECONDS == 3600
     assert settings.RESULT_MAX_KB == 1024
+    assert settings.PLUGIN_IDLE_SECONDS == 300
+    assert settings.MAX_TOOL_CALLS == 2
+    assert settings.TOOL_QUEUE_MAX == 8
+    assert settings.TOOL_QUEUE_WAIT_SECONDS == 10
+    assert settings.RESULT_TOTAL_MAX_MB == 500
 
 
 def test_missing_secret_fails() -> None:
@@ -156,9 +160,25 @@ def test_log_level_normalized() -> None:
     assert settings.LOG_LEVEL == "DEBUG"
 
 
+def test_missing_master_key_fails() -> None:
+    with pytest.raises(ConfigError, match="CREDENTIALS_MASTER_KEY is required"):
+        Settings.from_env(build_env(CREDENTIALS_MASTER_KEY=None))
+
+
+def test_malformed_master_key_fails() -> None:
+    with pytest.raises(ConfigError, match="CREDENTIALS_MASTER_KEY"):
+        Settings.from_env(build_env(CREDENTIALS_MASTER_KEY="too-short"))
+
+
+def test_master_key_is_redacted_in_repr() -> None:
+    settings = Settings.from_env(build_env())
+    assert settings.CREDENTIALS_MASTER_KEY not in repr(settings)
+
+
 def test_get_settings_is_cached(monkeypatch: pytest.MonkeyPatch) -> None:
     monkeypatch.setenv("MCP_SECRET", TEST_SECRET)
     monkeypatch.setenv("BASE_URL", TEST_BASE_URL)
+    monkeypatch.setenv("CREDENTIALS_MASTER_KEY", TEST_MASTER_KEY)
     get_settings.cache_clear()
     try:
         assert get_settings() is get_settings()

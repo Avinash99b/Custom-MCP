@@ -24,7 +24,7 @@ from custom_mcp.plugins.loader import PluginLoader
 from custom_mcp.plugins.logs import PluginLogs
 from custom_mcp.plugins.manager import PluginConnectError, PluginManager
 from custom_mcp.storage.manager import StorageManager
-from custom_mcp.storage.redis_client import AsyncRedis, SyncRedis
+from custom_mcp.storage.state import AsyncStateStore, StateStore
 from tests.helpers import TEST_BASE_URL, build_plugin_zip
 
 SLUG = "oauthdemo"
@@ -93,7 +93,7 @@ class Plugin(MCPPlugin):
 '''
 
 
-def _store_manager(redis: AsyncRedis, tmp_path: Path) -> PluginManager:
+def _store_manager(redis: AsyncStateStore, tmp_path: Path) -> PluginManager:
     """A store-only manager: enough for the state create/consume helpers."""
     return PluginManager(
         redis,
@@ -105,8 +105,8 @@ def _store_manager(redis: AsyncRedis, tmp_path: Path) -> PluginManager:
 
 @asynccontextmanager
 async def _full_manager(
-    redis_async: AsyncRedis,
-    redis_sync: SyncRedis,
+    state_async: AsyncStateStore,
+    state_sync: StateStore,
     tmp_path: Path,
     *,
     source: str = _OAUTH_PLUGIN,
@@ -120,11 +120,11 @@ async def _full_manager(
         tool_timeout=5.0,
         shutdown_timeout=1.0,
     )
-    logs = PluginLogs(redis_sync, redis_async)
-    storage = StorageManager(redis_sync, redis_async)
+    logs = PluginLogs(state_sync, state_async)
+    storage = StorageManager(state_sync, state_async)
     loader = PluginLoader(host, load_timeout=5.0, sanitize_error=logs.redact, log=logs.write)
     manager = PluginManager(
-        redis_async,
+        state_async,
         data_dir=tmp_path / "data",
         max_plugin_zip_bytes=2 * 1024 * 1024,
         base_url=TEST_BASE_URL,
@@ -185,8 +185,8 @@ async def _meta(manager: PluginManager, slug: str = SLUG) -> dict[str, Any]:
     return await manager.read_health(slug)
 
 
-async def _stored_secret(redis_async: AsyncRedis, key: str, slug: str = SLUG) -> Any:
-    raw = await redis_async.get(f"plugin:{slug}:secret:{key}")
+async def _stored_secret(state_async: AsyncStateStore, key: str, slug: str = SLUG) -> Any:
+    raw = await state_async.get(f"plugin:{slug}:secret:{key}")
     assert raw is not None
     return json.loads(raw)
 
@@ -195,50 +195,51 @@ async def _stored_secret(redis_async: AsyncRedis, key: str, slug: str = SLUG) ->
 
 
 async def test_create_oauth_state_stores_slug_and_expiry(
-    redis_async: AsyncRedis, tmp_path: Path
+    state_async: AsyncStateStore, tmp_path: Path
 ) -> None:
-    manager = _store_manager(redis_async, tmp_path)
+    manager = _store_manager(state_async, tmp_path)
     state = await manager.create_oauth_state("demo")
 
-    raw = await redis_async.get(_state_key(state))
+    raw = await state_async.get(_state_key(state))
     assert raw is not None
     payload = json.loads(raw)
     assert payload["slug"] == "demo"
+    assert payload["account_id"] == "default"
     assert isinstance(payload["created_at"], str) and payload["created_at"]
-    assert set(payload) == {"slug", "created_at"}
+    assert set(payload) == {"slug", "account_id", "created_at"}
 
-    ttl = await redis_async.ttl(_state_key(state))
+    ttl = await state_async.ttl(_state_key(state))
     assert 0 < ttl <= 600
 
 
 async def test_consume_oauth_state_is_single_use(
-    redis_async: AsyncRedis, tmp_path: Path
+    state_async: AsyncStateStore, tmp_path: Path
 ) -> None:
-    manager = _store_manager(redis_async, tmp_path)
+    manager = _store_manager(state_async, tmp_path)
     state = await manager.create_oauth_state("demo")
 
     assert await manager.consume_oauth_state(state, "demo") is True
     # GETDEL removed the key; a replay cannot succeed.
-    assert await redis_async.get(_state_key(state)) is None
+    assert await state_async.get(_state_key(state)) is None
     assert await manager.consume_oauth_state(state, "demo") is False
 
 
 async def test_consume_oauth_state_rejects_slug_mismatch(
-    redis_async: AsyncRedis, tmp_path: Path
+    state_async: AsyncStateStore, tmp_path: Path
 ) -> None:
-    manager = _store_manager(redis_async, tmp_path)
+    manager = _store_manager(state_async, tmp_path)
     state = await manager.create_oauth_state("demo")
 
     assert await manager.consume_oauth_state(state, "other") is False
     # A mismatched consume still spends the token (single-use, no replay).
-    assert await redis_async.get(_state_key(state)) is None
+    assert await state_async.get(_state_key(state)) is None
 
 
 @pytest.mark.parametrize("state", ["", "unknown-state"])
 async def test_consume_oauth_state_rejects_unknown_and_empty(
-    redis_async: AsyncRedis, tmp_path: Path, state: str
+    state_async: AsyncStateStore, tmp_path: Path, state: str
 ) -> None:
-    manager = _store_manager(redis_async, tmp_path)
+    manager = _store_manager(state_async, tmp_path)
     assert await manager.consume_oauth_state(state, "demo") is False
 
 
@@ -246,9 +247,9 @@ async def test_consume_oauth_state_rejects_unknown_and_empty(
 
 
 async def test_connect_oauth_sign_in_url_stores_credentials(
-    redis_async: AsyncRedis, redis_sync: SyncRedis, tmp_path: Path
+    state_async: AsyncStateStore, state_sync: StateStore, tmp_path: Path
 ) -> None:
-    async with _full_manager(redis_async, redis_sync, tmp_path) as manager:
+    async with _full_manager(state_async, state_sync, tmp_path) as manager:
         detail = await manager.connect(
             SLUG,
             mode="oauth",
@@ -260,13 +261,13 @@ async def test_connect_oauth_sign_in_url_stores_credentials(
         redirect = detail["redirect_url"]
         assert redirect.startswith("https://provider.example.com/authorize")
         state = _state_from_url(redirect)
-        assert await redis_async.get(_state_key(state)) is not None
+        assert await state_async.get(_state_key(state)) is not None
 
         # Credentials are stored before the hook (exact, untrimmed).
-        assert await redis_async.get(
+        assert await state_async.get(
             f"plugin:{SLUG}:secret:core.oauth_client_id"
         ) == json.dumps(CLIENT_ID)
-        assert await redis_async.get(
+        assert await state_async.get(
             f"plugin:{SLUG}:secret:core.oauth_client_secret"
         ) == json.dumps(CLIENT_SECRET)
 
@@ -280,9 +281,9 @@ async def test_connect_oauth_sign_in_url_stores_credentials(
 
 
 async def test_connect_oauth_reuses_stored_client_id(
-    redis_async: AsyncRedis, redis_sync: SyncRedis, tmp_path: Path
+    state_async: AsyncStateStore, state_sync: StateStore, tmp_path: Path
 ) -> None:
-    async with _full_manager(redis_async, redis_sync, tmp_path) as manager:
+    async with _full_manager(state_async, state_sync, tmp_path) as manager:
         first = await manager.connect(
             SLUG, mode="oauth", credentials={"client_id": CLIENT_ID}
         )
@@ -299,26 +300,26 @@ async def test_connect_oauth_reuses_stored_client_id(
 
 @pytest.mark.parametrize("credentials", [{}, {"client_id": None}, {"client_id": 5}])
 async def test_connect_oauth_requires_client_id(
-    redis_async: AsyncRedis,
-    redis_sync: SyncRedis,
+    state_async: AsyncStateStore,
+    state_sync: StateStore,
     tmp_path: Path,
     credentials: dict[str, Any],
 ) -> None:
-    async with _full_manager(redis_async, redis_sync, tmp_path) as manager:
+    async with _full_manager(state_async, state_sync, tmp_path) as manager:
         with pytest.raises(PluginConnectError) as excinfo:
             await manager.connect(SLUG, mode="oauth", credentials=credentials)
         assert excinfo.value.code == "invalid_request"
         assert excinfo.value.message == "A client id is required."
         # Nothing stored and no state created.
-        assert await redis_async.get(f"plugin:{SLUG}:secret:core.oauth_client_id") is None
-        keys = [key async for key in redis_async.scan_iter(match="core:oauth_state:*")]
+        assert await state_async.get(f"plugin:{SLUG}:secret:core.oauth_client_id") is None
+        keys = [key async for key in state_async.scan_iter(match="core:oauth_state:*")]
         assert keys == []
 
 
 async def test_connect_oauth_inserts_state_into_redirect_url(
-    redis_async: AsyncRedis, redis_sync: SyncRedis, tmp_path: Path
+    state_async: AsyncStateStore, state_sync: StateStore, tmp_path: Path
 ) -> None:
-    async with _full_manager(redis_async, redis_sync, tmp_path) as manager:
+    async with _full_manager(state_async, state_sync, tmp_path) as manager:
         _module().REDIRECT_URL[0] = (
             "https://provider.example.com/cb?code=abc&state=old#frag"
         )
@@ -336,7 +337,7 @@ async def test_connect_oauth_inserts_state_into_redirect_url(
         assert dict(params)["state"] != "old"
         assert urlsplit(redirect).fragment == "frag"
         state = dict(params)["state"]
-        assert await redis_async.get(_state_key(state)) is not None
+        assert await state_async.get(_state_key(state)) is not None
 
 
 @pytest.mark.parametrize(
@@ -344,12 +345,12 @@ async def test_connect_oauth_inserts_state_into_redirect_url(
     ["javascript:alert(1)", "//evil.example.com/cb", "not a url", "ftp://x/y"],
 )
 async def test_connect_oauth_rejects_hostile_redirect_url(
-    redis_async: AsyncRedis,
-    redis_sync: SyncRedis,
+    state_async: AsyncStateStore,
+    state_sync: StateStore,
     tmp_path: Path,
     hostile: str,
 ) -> None:
-    async with _full_manager(redis_async, redis_sync, tmp_path) as manager:
+    async with _full_manager(state_async, state_sync, tmp_path) as manager:
         _module().REDIRECT_URL[0] = hostile
         detail = await manager.connect(
             SLUG,
@@ -366,9 +367,9 @@ async def test_connect_oauth_rejects_hostile_redirect_url(
 
 
 async def test_connect_oauth_rejects_non_http_sign_in_url(
-    redis_async: AsyncRedis, redis_sync: SyncRedis, tmp_path: Path
+    state_async: AsyncStateStore, state_sync: StateStore, tmp_path: Path
 ) -> None:
-    async with _full_manager(redis_async, redis_sync, tmp_path) as manager:
+    async with _full_manager(state_async, state_sync, tmp_path) as manager:
         _module().SIGN_IN_URL[0] = "ftp://provider.example.com/authorize"
         detail = await manager.connect(
             SLUG, mode="oauth", credentials={"client_id": CLIENT_ID}
@@ -379,9 +380,9 @@ async def test_connect_oauth_rejects_non_http_sign_in_url(
 
 
 async def test_connect_oauth_secret_retained_for_description_redaction(
-    redis_async: AsyncRedis, redis_sync: SyncRedis, tmp_path: Path
+    state_async: AsyncStateStore, state_sync: StateStore, tmp_path: Path
 ) -> None:
-    async with _full_manager(redis_async, redis_sync, tmp_path) as manager:
+    async with _full_manager(state_async, state_sync, tmp_path) as manager:
         await manager.connect(
             SLUG,
             mode="oauth",
@@ -396,10 +397,10 @@ async def test_connect_oauth_secret_retained_for_description_redaction(
         # still redacted in the post-disconnect description.
         detail = await manager.disconnect(SLUG)
         assert (
-            await _stored_secret(redis_async, "core.oauth_client_id") == CLIENT_ID
+            await _stored_secret(state_async, "core.oauth_client_id") == CLIENT_ID
         )
         assert (
-            await _stored_secret(redis_async, "core.oauth_client_secret")
+            await _stored_secret(state_async, "core.oauth_client_secret")
             == CLIENT_SECRET
         )
         assert CLIENT_SECRET not in json.dumps(detail)
@@ -410,9 +411,9 @@ async def test_connect_oauth_secret_retained_for_description_redaction(
 
 
 async def test_complete_oauth_connects_and_consumes_state(
-    redis_async: AsyncRedis, redis_sync: SyncRedis, tmp_path: Path
+    state_async: AsyncStateStore, state_sync: StateStore, tmp_path: Path
 ) -> None:
-    async with _full_manager(redis_async, redis_sync, tmp_path) as manager:
+    async with _full_manager(state_async, state_sync, tmp_path) as manager:
         started = await manager.connect(
             SLUG, mode="oauth", credentials={"client_id": CLIENT_ID}
         )
@@ -422,7 +423,7 @@ async def test_complete_oauth_connects_and_consumes_state(
         assert detail["status"] == "connected"
         assert detail["auth_mode"] == "oauth"
         # The state was consumed by the completion.
-        assert await redis_async.get(_state_key(state)) is None
+        assert await state_async.get(_state_key(state)) is None
 
         # A reused state cannot mutate status again.
         with pytest.raises(PluginConnectError):
@@ -431,9 +432,9 @@ async def test_complete_oauth_connects_and_consumes_state(
 
 
 async def test_complete_oauth_forged_state_leaves_status_unchanged(
-    redis_async: AsyncRedis, redis_sync: SyncRedis, tmp_path: Path
+    state_async: AsyncStateStore, state_sync: StateStore, tmp_path: Path
 ) -> None:
-    async with _full_manager(redis_async, redis_sync, tmp_path) as manager:
+    async with _full_manager(state_async, state_sync, tmp_path) as manager:
         await manager.connect(SLUG, mode="oauth", credentials={"client_id": CLIENT_ID})
         before = await _meta(manager)
         assert before["status"] == "oauth_required"
@@ -448,9 +449,9 @@ async def test_complete_oauth_forged_state_leaves_status_unchanged(
 
 
 async def test_complete_oauth_plugin_failure_sets_safe_error(
-    redis_async: AsyncRedis, redis_sync: SyncRedis, tmp_path: Path
+    state_async: AsyncStateStore, state_sync: StateStore, tmp_path: Path
 ) -> None:
-    async with _full_manager(redis_async, redis_sync, tmp_path) as manager:
+    async with _full_manager(state_async, state_sync, tmp_path) as manager:
         started = await manager.connect(
             SLUG, mode="oauth", credentials={"client_id": CLIENT_ID}
         )
@@ -468,19 +469,19 @@ async def test_complete_oauth_plugin_failure_sets_safe_error(
 
 
 async def test_callback_invalid_slug_is_404(
-    redis_async: AsyncRedis, redis_sync: SyncRedis, tmp_path: Path
+    state_async: AsyncStateStore, state_sync: StateStore, tmp_path: Path
 ) -> None:
-    async with _full_manager(redis_async, redis_sync, tmp_path) as manager:
+    async with _full_manager(state_async, state_sync, tmp_path) as manager:
         response = await oauth_callback(_callback_request(manager, "Bad", "state=x"))
         assert response.status_code == 404
         body = json.loads(bytes(response.body))
         assert body["error"]["code"] == "not_found"
 
 
-async def test_callback_unknown_slug_is_404(redis_async: AsyncRedis, tmp_path: Path) -> None:
+async def test_callback_unknown_slug_is_404(state_async: AsyncStateStore, tmp_path: Path) -> None:
     # A valid-format but unknown slug has no dashboard entry to redirect to, so
     # the route mirrors every other slug-bound plugin route and returns 404.
-    manager = _store_manager(redis_async, tmp_path)
+    manager = _store_manager(state_async, tmp_path)
     response = await oauth_callback(_callback_request(manager, "ghost", "state=x"))
     assert response.status_code == 404
     body = json.loads(bytes(response.body))
@@ -488,9 +489,9 @@ async def test_callback_unknown_slug_is_404(redis_async: AsyncRedis, tmp_path: P
 
 
 async def test_callback_success_redirects_to_fixed_relative_url(
-    redis_async: AsyncRedis, redis_sync: SyncRedis, tmp_path: Path
+    state_async: AsyncStateStore, state_sync: StateStore, tmp_path: Path
 ) -> None:
-    async with _full_manager(redis_async, redis_sync, tmp_path) as manager:
+    async with _full_manager(state_async, state_sync, tmp_path) as manager:
         started = await manager.connect(
             SLUG,
             mode="oauth",
@@ -510,9 +511,9 @@ async def test_callback_success_redirects_to_fixed_relative_url(
 
 
 async def test_callback_missing_state_redirects_failed(
-    redis_async: AsyncRedis, redis_sync: SyncRedis, tmp_path: Path
+    state_async: AsyncStateStore, state_sync: StateStore, tmp_path: Path
 ) -> None:
-    async with _full_manager(redis_async, redis_sync, tmp_path) as manager:
+    async with _full_manager(state_async, state_sync, tmp_path) as manager:
         await manager.connect(SLUG, mode="oauth", credentials={"client_id": CLIENT_ID})
         response = await oauth_callback(_callback_request(manager, SLUG, "code=good"))
         assert response.status_code == 303
@@ -521,9 +522,9 @@ async def test_callback_missing_state_redirects_failed(
 
 
 async def test_callback_forged_state_never_changes_status(
-    redis_async: AsyncRedis, redis_sync: SyncRedis, tmp_path: Path
+    state_async: AsyncStateStore, state_sync: StateStore, tmp_path: Path
 ) -> None:
-    async with _full_manager(redis_async, redis_sync, tmp_path) as manager:
+    async with _full_manager(state_async, state_sync, tmp_path) as manager:
         await manager.connect(SLUG, mode="oauth", credentials={"client_id": CLIENT_ID})
         response = await oauth_callback(
             _callback_request(manager, SLUG, "code=good&state=forged")
@@ -534,9 +535,9 @@ async def test_callback_forged_state_never_changes_status(
 
 
 async def test_callback_provider_error_requires_valid_state(
-    redis_async: AsyncRedis, redis_sync: SyncRedis, tmp_path: Path
+    state_async: AsyncStateStore, state_sync: StateStore, tmp_path: Path
 ) -> None:
-    async with _full_manager(redis_async, redis_sync, tmp_path) as manager:
+    async with _full_manager(state_async, state_sync, tmp_path) as manager:
         started = await manager.connect(
             SLUG, mode="oauth", credentials={"client_id": CLIENT_ID}
         )
@@ -563,7 +564,7 @@ async def test_callback_provider_error_requires_valid_state(
         assert "access_denied" not in valid.headers["location"]
         assert (await _meta(manager))["status"] == "oauth_required"
         # The provider-error path consumed the single-use state.
-        assert await redis_async.get(_state_key(state)) is None
+        assert await state_async.get(_state_key(state)) is None
 
         replay = await oauth_callback(
             _callback_request(manager, SLUG, f"error=access_denied&state={state}")
@@ -572,9 +573,9 @@ async def test_callback_provider_error_requires_valid_state(
 
 
 async def test_callback_plugin_failure_redirects_failed(
-    redis_async: AsyncRedis, redis_sync: SyncRedis, tmp_path: Path
+    state_async: AsyncStateStore, state_sync: StateStore, tmp_path: Path
 ) -> None:
-    async with _full_manager(redis_async, redis_sync, tmp_path) as manager:
+    async with _full_manager(state_async, state_sync, tmp_path) as manager:
         started = await manager.connect(
             SLUG, mode="oauth", credentials={"client_id": CLIENT_ID}
         )
@@ -590,9 +591,9 @@ async def test_callback_plugin_failure_redirects_failed(
 
 
 async def test_disconnect_preserves_oauth_app_credentials_and_wipes_tokens(
-    redis_async: AsyncRedis, redis_sync: SyncRedis, tmp_path: Path
+    state_async: AsyncStateStore, state_sync: StateStore, tmp_path: Path
 ) -> None:
-    async with _full_manager(redis_async, redis_sync, tmp_path) as manager:
+    async with _full_manager(state_async, state_sync, tmp_path) as manager:
         await manager.connect(
             SLUG,
             mode="oauth",
@@ -600,33 +601,33 @@ async def test_disconnect_preserves_oauth_app_credentials_and_wipes_tokens(
         )
         # Derived session secrets an OAuth plugin would hold, plus an API key
         # that must not survive a disconnect.
-        await redis_async.set(
+        await state_async.set(
             f"plugin:{SLUG}:secret:oauth_access_token", json.dumps("access-1")
         )
-        await redis_async.set(
+        await state_async.set(
             f"plugin:{SLUG}:secret:oauth_refresh_token", json.dumps("refresh-1")
         )
-        await redis_async.set(
+        await state_async.set(
             f"plugin:{SLUG}:secret:core.api_key", json.dumps("api-key-1")
         )
 
         detail = await manager.disconnect(SLUG)
         assert detail["status"] == "not_connected"
-        assert await redis_async.get(
+        assert await state_async.get(
             f"plugin:{SLUG}:secret:oauth_access_token"
         ) is None
-        assert await redis_async.get(
+        assert await state_async.get(
             f"plugin:{SLUG}:secret:oauth_refresh_token"
         ) is None
-        assert await redis_async.get(
+        assert await state_async.get(
             f"plugin:{SLUG}:secret:core.api_key"
         ) is None
         # OAuth app registration survives so the next Sign In can reuse it.
         assert (
-            await _stored_secret(redis_async, "core.oauth_client_id") == CLIENT_ID
+            await _stored_secret(state_async, "core.oauth_client_id") == CLIENT_ID
         )
         assert (
-            await _stored_secret(redis_async, "core.oauth_client_secret")
+            await _stored_secret(state_async, "core.oauth_client_secret")
             == CLIENT_SECRET
         )
 
@@ -636,3 +637,39 @@ async def test_disconnect_preserves_oauth_app_credentials_and_wipes_tokens(
         assert again["status"] == "oauth_required"
         assert isinstance(again.get("redirect_url"), str)
         assert again["redirect_url"].startswith("https://")
+
+
+async def test_oauth_state_is_bound_to_account_and_single_use(
+    state_async: AsyncStateStore, tmp_path: Path
+) -> None:
+    manager = _store_manager(state_async, tmp_path)
+    await state_async.ensure_default_account("demo")
+    await state_async.create_account("demo", "work", label="Work")
+    state = await manager.create_oauth_state("demo", account_id="work")
+    assert await manager.consume_oauth_state(state, "demo") is True
+    assert await manager.consume_oauth_state(state, "demo") is False
+
+
+async def test_oauth_callback_connects_only_the_account_in_the_state(
+    state_async: AsyncStateStore, state_sync: StateStore, tmp_path: Path
+) -> None:
+    async with _full_manager(state_async, state_sync, tmp_path) as manager:
+        await state_async.ensure_default_account(SLUG)
+        await state_async.create_account(SLUG, "work", label="Work")
+        detail = await manager.connect(
+            SLUG,
+            mode="oauth",
+            credentials={"client_id": CLIENT_ID, "client_secret": CLIENT_SECRET},
+            account_id="work",
+        )
+        state = _state_from_url(detail["redirect_url"])
+        raw = await state_async.get(_state_key(state))
+        assert raw is not None and json.loads(raw)["account_id"] == "work"
+        completed = await manager.complete_oauth(SLUG, code="abc", state=state)
+        work = next(a for a in completed["accounts"] if a["id"] == "work")
+        default = next(a for a in completed["accounts"] if a["id"] == "default")
+        assert work["status"] == "connected"
+        assert "oauth_access_token" in work["secret_names"]
+        assert "core.oauth_client_id" in work["secret_names"]
+        assert default["status"] == "not_connected"
+        assert default["secret_names"] == []

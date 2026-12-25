@@ -1,6 +1,6 @@
 """Server-side result handles for the multiplexer and JavaScript scripts.
 
-Stored results live in Redis under ``core:result:{id}`` with a TTL, so a
+Stored results live in the SQLite state database under ``core:result:{id}`` with a TTL, so a
 script or a later ``call_tool`` request can reference a value by handle without
 sending the whole payload back through the model.  The ``core:`` namespace and
 the TTL both keep these transient values out of backups.
@@ -8,13 +8,17 @@ the TTL both keep these transient values out of backups.
 
 from __future__ import annotations
 
+import asyncio
+import contextlib
 import json
+import os
 import re
 import secrets
+import tempfile
 from dataclasses import dataclass
 from typing import Any, Protocol
 
-from custom_mcp.storage.redis_client import AsyncRedis
+from custom_mcp.storage.state import AsyncStateStore
 
 RESULT_PREFIX = "res_"
 RESULT_KEY_PREFIX = "core:result:"
@@ -62,12 +66,13 @@ def preview_value(value: Any) -> str:
 
 
 @dataclass(slots=True)
-class RedisResultStore:
-    """Redis-backed result handles with a TTL and a per-value size cap."""
+class StateResultStore:
+    """SQLite-backed result handles with a TTL and a per-value size cap."""
 
-    redis: AsyncRedis
+    state: AsyncStateStore
     ttl_seconds: int = 3600
     max_bytes: int = 1024 * 1024
+    files_dir: str | None = None
 
     def __post_init__(self) -> None:
         if self.ttl_seconds <= 0:
@@ -94,10 +99,27 @@ class RedisResultStore:
                 f"Result is {size} bytes; the limit is {self.max_bytes} bytes.",
             )
         result_id = RESULT_PREFIX + secrets.token_urlsafe(18)
+        key = RESULT_KEY_PREFIX + result_id
         try:
-            await self.redis.set(
-                RESULT_KEY_PREFIX + result_id, payload, ex=self.ttl_seconds
-            )
+            if self.files_dir is not None:
+                filename = f"{result_id}.json"
+                await asyncio.to_thread(
+                    self._write_file, self.files_dir, filename, payload
+                )
+                try:
+                    await self.state.set_result_file(
+                        key,
+                        json.dumps({"file": filename}),
+                        size=size,
+                        ex=self.ttl_seconds,
+                    )
+                except Exception:
+                    await asyncio.to_thread(
+                        self._unlink, self.files_dir, filename
+                    )
+                    raise
+            else:
+                await self.state.set(key, payload, ex=self.ttl_seconds)
         except Exception as exc:
             raise ResultError(
                 "result_store_unavailable",
@@ -106,13 +128,59 @@ class RedisResultStore:
             ) from exc
         return result_id
 
+    @staticmethod
+    def _write_file(directory: str, filename: str, payload: str) -> None:
+        os.makedirs(directory, exist_ok=True)
+        fd, temp_path = tempfile.mkstemp(dir=directory, prefix=".tmp-")
+        try:
+            with os.fdopen(fd, "w", encoding="utf-8") as handle:
+                handle.write(payload)
+                handle.flush()
+                os.fsync(handle.fileno())
+            os.replace(temp_path, os.path.join(directory, filename))
+        except BaseException:
+            with contextlib.suppress(OSError):
+                os.unlink(temp_path)
+            raise
+
+    @staticmethod
+    def _unlink(directory: str, filename: str) -> None:
+        with contextlib.suppress(OSError):
+            os.unlink(os.path.join(directory, filename))
+
+    async def _read_payload(self, raw: str) -> str:
+        try:
+            meta = json.loads(raw)
+        except ValueError:
+            return raw
+        if (
+            isinstance(meta, dict)
+            and isinstance(meta.get("file"), str)
+            and self.files_dir is not None
+            and "/" not in meta["file"]
+        ):
+            try:
+                return await asyncio.to_thread(
+                    self._read_file, self.files_dir, meta["file"]
+                )
+            except OSError as exc:
+                raise ResultError(
+                    "not_found", "Stored result was not found or has expired."
+                ) from exc
+        return raw
+
+    @staticmethod
+    def _read_file(directory: str, filename: str) -> str:
+        with open(os.path.join(directory, filename), encoding="utf-8") as handle:
+            return handle.read()
+
     async def get(self, result_id: str) -> Any:
         if not isinstance(result_id, str) or RESULT_ID_RE.fullmatch(result_id) is None:
             raise ResultError(
                 "not_found", "Stored result was not found or has expired."
             )
         try:
-            raw = await self.redis.get(RESULT_KEY_PREFIX + result_id)
+            raw = await self.state.get(RESULT_KEY_PREFIX + result_id)
         except Exception as exc:
             raise ResultError(
                 "result_store_unavailable",
@@ -124,8 +192,11 @@ class RedisResultStore:
                 "not_found", "Stored result was not found or has expired."
             )
         try:
-            return json.loads(raw)
-        except ValueError as exc:
+            payload = await self._read_payload(raw)
+            return json.loads(payload)
+        except ResultError:
+            raise
+        except (ValueError, OSError) as exc:
             raise ResultError(
                 "not_found", "Stored result was not found or has expired."
             ) from exc
@@ -190,9 +261,9 @@ __all__ = [
     "RESULT_KEY_PREFIX",
     "RESULT_PREFIX",
     "InvalidReference",
-    "RedisResultStore",
     "ResultError",
     "ResultStore",
+    "StateResultStore",
     "preview_value",
     "resolve_refs",
 ]

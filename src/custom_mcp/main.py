@@ -3,8 +3,10 @@
 from __future__ import annotations
 
 import asyncio
+import os
+import sys
 from collections.abc import AsyncIterator, Coroutine
-from contextlib import asynccontextmanager
+from contextlib import asynccontextmanager, suppress
 from pathlib import Path
 from typing import Any
 
@@ -33,20 +35,16 @@ from custom_mcp.backup import BackupService, RestoreService
 from custom_mcp.config import Settings, get_settings
 from custom_mcp.health import HealthScheduler
 from custom_mcp.logging import RequestContextMiddleware, configure_logging, get_logger
-from custom_mcp.mcp.results import RedisResultStore
+from custom_mcp.mcp.results import StateResultStore
 from custom_mcp.mcp.router import MCPRouter
 from custom_mcp.mcp.scripting import ScriptLimits
 from custom_mcp.plugins.host import PluginHost
 from custom_mcp.plugins.loader import PluginLoader
 from custom_mcp.plugins.logs import PluginLogs
 from custom_mcp.plugins.manager import PluginManager
+from custom_mcp.resources import read_memory_usage_mb
 from custom_mcp.storage.manager import StorageManager
-from custom_mcp.storage.redis_client import (
-    AsyncRedis,
-    SyncRedis,
-    create_async_redis,
-    create_sync_redis,
-)
+from custom_mcp.storage.state import AsyncStateStore, StateStore, create_state_store
 
 logger = get_logger("main")
 
@@ -108,20 +106,20 @@ def _read_static(name: str) -> str:
     return (STATIC_DIR / name).read_text(encoding="utf-8")
 
 
-async def _close_owned_async(redis: AsyncRedis) -> None:
-    """Close an app-owned async Redis client, never masking the original error."""
+async def _close_owned_async(state: AsyncStateStore) -> None:
+    """Close an app-owned async state facade, never masking the original error."""
     try:
-        await redis.aclose()
+        await state.aclose()
     except Exception:
-        logger.warning("error closing async redis client")
+        logger.warning("error closing async state store")
 
 
-def _close_owned_sync(redis: SyncRedis) -> None:
-    """Close an app-owned sync Redis client, always attempted after the async one."""
+def _close_owned_sync(state: StateStore) -> None:
+    """Close an app-owned SQLite state store, always attempted after the async one."""
     try:
-        redis.close()
+        state.close()
     except Exception:
-        logger.warning("error closing sync redis client")
+        logger.warning("error closing state store")
 
 
 async def _settle(coro: Coroutine[Any, Any, Any]) -> tuple[Any, bool]:
@@ -158,15 +156,15 @@ async def login_page(request: Request) -> Response:
 
 
 async def healthz(request: Request) -> Response:
-    """Report health, verifying Redis connectivity."""
-    redis: AsyncRedis = request.app.state.redis_async
+    """Report health, verifying SQLite state connectivity."""
+    state: AsyncStateStore = request.app.state.state_async
     try:
-        ok = await redis.ping()
+        ok = await state.ping()
     except Exception:
-        logger.warning("redis_health_check_failed", exc_info=True)
-        return error_response(503, "unavailable", "Redis is unavailable.")
+        logger.warning("state_health_check_failed", exc_info=True)
+        return error_response(503, "unavailable", "State storage is unavailable.")
     if not ok:
-        return error_response(503, "unavailable", "Redis is unavailable.")
+        return error_response(503, "unavailable", "State storage is unavailable.")
     return JSONResponse({"status": "ok"}, headers={"Cache-Control": "no-store"})
 
 
@@ -189,11 +187,54 @@ def _routes(mcp_router: MCPRouter) -> list[Route | Mount]:
     ]
 
 
+async def _idle_loop(manager: PluginManager, idle_seconds: float) -> None:
+    """Unload idle plugin instances periodically without dropping cached tools."""
+    interval = max(1.0, min(60.0, idle_seconds / 2.0))
+    while True:
+        await asyncio.sleep(interval)
+        try:
+            await manager.unload_idle(idle_seconds)
+        except asyncio.CancelledError:
+            raise
+        except Exception:
+            logger.warning("plugin_idle_sweep_failed", exc_info=True)
+
+
+async def _cleanup_loop(state: AsyncStateStore) -> None:
+    """Periodically remove expired rows and enforce result caps."""
+    while True:
+        await asyncio.sleep(60)
+        try:
+            await state.cleanup_expired()
+        except asyncio.CancelledError:
+            raise
+        except Exception:
+            logger.warning("state_cleanup_failed", exc_info=True)
+
+
+def _configured_uvicorn_workers() -> int:
+    """Return a configured worker count from argv or the environment (default 1)."""
+    workers = 1
+    env_value = os.environ.get("WEB_CONCURRENCY") or os.environ.get("UVICORN_WORKERS")
+    if env_value:
+        with suppress(ValueError):
+            workers = max(workers, int(env_value))
+    argv = sys.argv[1:]
+    for index, token in enumerate(argv):
+        if token in ("--workers", "-w") and index + 1 < len(argv):
+            with suppress(ValueError):
+                workers = max(workers, int(argv[index + 1]))
+        elif token.startswith("--workers="):
+            with suppress(ValueError):
+                workers = max(workers, int(token.split("=", 1)[1]))
+    return workers
+
+
 def create_app(
     *,
     settings: Settings | None = None,
-    redis_async: AsyncRedis | None = None,
-    redis_sync: SyncRedis | None = None,
+    state_async: AsyncStateStore | None = None,
+    state_sync: StateStore | None = None,
     authenticator: Authenticator | None = None,
     plugin_host: PluginHost | None = None,
     plugin_loader: PluginLoader | None = None,
@@ -203,25 +244,49 @@ def create_app(
 ) -> Starlette:
     """Build the ASGI application.
 
-    Settings, both Redis clients and the plugin runtime collaborators can be
-    injected for tests. Clients created here are owned by the app and closed on
-    shutdown; injected ones are not. A ``PluginHost`` created here owns its
+    Settings, the SQLite state store and the plugin runtime collaborators can
+    be injected for tests. Stores created here are owned by the app and closed
+    on shutdown; injected ones are not. A ``PluginHost`` created here owns its
     thread pool and is closed on shutdown; an injected host owns its own. An
     ``mcp_router`` may be injected; otherwise one is built around the host.
     """
+    if _configured_uvicorn_workers() > 1:
+        raise RuntimeError(
+            "Custom MCP supports exactly one uvicorn worker and one app instance"
+        )
     resolved = settings if settings is not None else get_settings()
-    owns_async = redis_async is None
-    owns_sync = redis_sync is None
+    # The master key is read exactly once; plugin code (trusted in-process code)
+    # must not be able to find it in the environment afterwards.
+    os.environ.pop("CREDENTIALS_MASTER_KEY", None)
+    owns_sync = state_sync is None and state_async is None
+    if state_sync is None:
+        if state_async is not None:
+            sync_state = state_async.sync
+        else:
+            sync_state = create_state_store(
+                resolved.DATA_DIR,
+                master_key=resolved.CREDENTIALS_MASTER_KEY,
+                result_max_bytes=resolved.RESULT_TOTAL_MAX_MB * 1024 * 1024,
+            )
+    else:
+        sync_state = state_sync
+    async_state = (
+        state_async if state_async is not None else AsyncStateStore(sync_state)
+    )
+    try:
+        sync_state.verify_credentials()
+    except Exception:
+        if owns_sync:
+            sync_state.close()
+        raise
     if plugin_loader is not None and plugin_host is None:
         raise ValueError(
             "plugin_loader requires an explicit plugin_host to avoid an orphaned executor"
         )
     owns_host = plugin_host is None
-    async_redis = redis_async if redis_async is not None else create_async_redis(resolved.REDIS_URL)
-    sync_redis = redis_sync if redis_sync is not None else create_sync_redis(resolved.REDIS_URL)
 
     sessions = SessionService(
-        async_redis,
+        async_state,
         ttl_seconds=resolved.session_ttl_seconds,
         cookie_secure=resolved.COOKIE_SECURE,
     )
@@ -230,11 +295,11 @@ def create_app(
     )
     limiter = LoginRateLimiter()
 
-    logs = plugin_logs if plugin_logs is not None else PluginLogs(sync_redis, async_redis)
+    logs = plugin_logs if plugin_logs is not None else PluginLogs(sync_state, async_state)
     storage = (
         plugin_storage
         if plugin_storage is not None
-        else StorageManager(sync_redis, async_redis)
+        else StorageManager(sync_state, async_state)
     )
     host = (
         plugin_host
@@ -246,6 +311,9 @@ def create_app(
             tool_timeout=resolved.TOOL_TIMEOUT_SECONDS,
             shutdown_timeout=5.0,
             log=logs.write,
+            max_tool_calls=resolved.MAX_TOOL_CALLS,
+            tool_queue_max=resolved.TOOL_QUEUE_MAX,
+            tool_queue_wait_seconds=float(resolved.TOOL_QUEUE_WAIT_SECONDS),
         )
     )
     loader = (
@@ -259,7 +327,7 @@ def create_app(
         )
     )
     plugin_manager = PluginManager(
-        async_redis,
+        async_state,
         data_dir=resolved.DATA_DIR,
         max_plugin_zip_bytes=resolved.MAX_PLUGIN_ZIP_MB * 1024 * 1024,
         base_url=resolved.BASE_URL,
@@ -269,6 +337,18 @@ def create_app(
         logs=logs,
         per_plugin_concurrency=resolved.PER_PLUGIN_CONCURRENCY,
     )
+    def _over_memory_limit() -> bool:
+        return read_memory_usage_mb() > float(resolved.MEMORY_SOFT_LIMIT_MB)
+
+    async def _relieve_memory() -> bool:
+        if not _over_memory_limit():
+            return True
+        await plugin_manager.unload_idle(force=True)
+        return not _over_memory_limit()
+
+    if plugin_host is None and hasattr(host, "set_memory_guard"):
+        host.set_memory_guard(_over_memory_limit, _relieve_memory)
+
     router = (
         mcp_router
         if mcp_router is not None
@@ -288,10 +368,11 @@ def create_app(
             # Let the root ``/mcp`` multiplexer honour each plugin's opt-out
             # flag. The callable reads live Redis metadata per request.
             multiplex_enabled=plugin_manager.multiplex_enabled,
-            results=RedisResultStore(
-                async_redis,
+            results=StateResultStore(
+                async_state,
                 ttl_seconds=resolved.RESULT_TTL_SECONDS,
                 max_bytes=resolved.RESULT_MAX_KB * 1024,
+                files_dir=str(Path(resolved.DATA_DIR) / "results"),
             ),
             script_limits=ScriptLimits(
                 timeout_seconds=resolved.SCRIPT_TIMEOUT_SECONDS,
@@ -300,10 +381,12 @@ def create_app(
                 max_calls=resolved.SCRIPT_MAX_CALLS,
                 max_concurrent=resolved.SCRIPT_MAX_CONCURRENT,
             ),
+            ensure_loaded=plugin_manager.ensure_loaded,
+            memory_guard=_relieve_memory,
         )
     )
-    backup_service = BackupService(plugin_manager, sync_redis)
-    restore_service = RestoreService(plugin_manager, storage, host)
+    backup_service = BackupService(plugin_manager, sync_state)
+    restore_service = RestoreService(plugin_manager, storage, host, state_sync=sync_state)
     health_scheduler = HealthScheduler(
         plugin_manager,
         host,
@@ -314,14 +397,34 @@ def create_app(
 
     @asynccontextmanager
     async def lifespan(app: Starlette) -> AsyncIterator[None]:
+        cleanup_task: asyncio.Task[None] | None = None
+        idle_task: asyncio.Task[None] | None = None
+        lock_acquired = False
         try:
+            sync_state.acquire_instance_lock()
+            lock_acquired = True
             try:
-                ok = await async_redis.ping()
+                ok = await async_state.ping()
             except Exception:
-                logger.error("startup redis check failed")
+                logger.error("startup state check failed")
                 raise
             if not ok:
-                raise RuntimeError("Redis ping returned a falsy result")
+                raise RuntimeError("state store ping returned a falsy result")
+            if os.environ.get("REDIS_URL") and await async_state.is_empty():
+                logger.warning(
+                    "legacy_redis_settings_detected",
+                    extra={
+                        "extra_fields": {
+                            "message": (
+                                "REDIS_URL is set but this version stores state in "
+                                "SQLite. Before upgrading, download a backup from the "
+                                "old version and restore it into the new version; see "
+                                "docs/DEPLOYMENT.md."
+                            )
+                        }
+                    },
+                )
+            await async_state.cleanup_expired()
             await plugin_manager.startup()
             # Keep the router in sync with live lifecycle changes from here on,
             # then mount every runtime the manager already loaded during startup
@@ -333,9 +436,16 @@ def create_app(
                 if not isinstance(slug, str):
                     continue
                 runtime = plugin_manager.runtime_for(slug)
-                if runtime is not None and runtime.instance is not None:
+                if runtime is not None:
                     await router.mount(runtime)
             await health_scheduler.start()
+            cleanup_task = asyncio.create_task(
+                _cleanup_loop(async_state), name="custom-mcp-cleanup"
+            )
+            idle_task = asyncio.create_task(
+                _idle_loop(plugin_manager, float(resolved.PLUGIN_IDLE_SECONDS)),
+                name="custom-mcp-idle",
+            )
             logger.info("startup complete")
             yield
         finally:
@@ -350,8 +460,13 @@ def create_app(
             # being cancelled, and a pending cancellation is re-raised after the
             # remaining steps rather than swallowed.
             cancelled: BaseException | None = None
-            # Stop health pings before plugins are torn down so no ping can race
-            # shutdown or run after the host executor closes.
+            # Stop health pings and cleanup before plugins are torn down so no
+            # background task can race shutdown or run after the host closes.
+            for background in (cleanup_task, idle_task):
+                if background is not None:
+                    background.cancel()
+                    with suppress(asyncio.CancelledError, Exception):
+                        await background
             try:
                 _, was = await _settle(health_scheduler.stop())
                 if was and cancelled is None:
@@ -385,15 +500,16 @@ def create_app(
                     cancelled = cancelled or exc
                 except Exception:
                     logger.warning("error closing plugin host")
-            if owns_async:
+            if owns_sync:
                 try:
-                    _, was = await _settle(_close_owned_async(async_redis))
+                    _, was = await _settle(_close_owned_async(async_state))
                     if was and cancelled is None:
                         cancelled = asyncio.CancelledError()
                 except asyncio.CancelledError as exc:
                     cancelled = cancelled or exc
-            if owns_sync:
-                _close_owned_sync(sync_redis)
+                _close_owned_sync(sync_state)
+            elif lock_acquired:
+                sync_state.release_instance_lock()
             if cancelled is not None:
                 raise cancelled
 
@@ -406,8 +522,8 @@ def create_app(
         },
     )
     app.state.settings = resolved
-    app.state.redis_async = async_redis
-    app.state.redis_sync = sync_redis
+    app.state.state_async = async_state
+    app.state.state_sync = sync_state
     app.state.sessions = sessions
     app.state.authenticator = auth
     app.state.login_rate_limiter = limiter
@@ -430,10 +546,16 @@ def run() -> None:
     """Console-script entry point: configure logging and serve with uvicorn."""
     import uvicorn
 
+    if _configured_uvicorn_workers() > 1:
+        raise RuntimeError(
+            "Custom MCP supports exactly one uvicorn worker and one app instance"
+        )
     settings = get_settings()
     configure_logging(settings.LOG_LEVEL)
+    app = create_app(settings=settings)
     uvicorn.run(
-        create_app(settings=settings),
+        app,
+        workers=1,
         host=settings.HOST,
         port=settings.PORT,
         log_config=None,

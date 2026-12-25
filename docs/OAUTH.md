@@ -80,7 +80,7 @@ a rejected refresh token returns `oauth_required` so the browser sign-in can run
 from `CUSTOM_MCP_OAUTH_DEMO_PROVIDER_URL` at call time.
 
 Run the automated end-to-end suite (real app + real callback route + real health
-cycle + loopback provider + fake Redis):
+cycle + loopback provider + fake SQLite):
 
 ```bash
 .venv/bin/python -m pytest -q tests/integration/test_oauth.py

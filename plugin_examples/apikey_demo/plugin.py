@@ -91,7 +91,7 @@ class ApiKeyDemoPlugin(MCPPlugin):
 
     def __init__(self, ctx: PluginContext) -> None:
         super().__init__(ctx)
-        self._last_status: Status = Status.NOT_CONNECTED
+        self._statuses: dict[str, Status] = {}
 
     # --- required methods ---------------------------------------------------
 
@@ -123,11 +123,11 @@ class ApiKeyDemoPlugin(MCPPlugin):
 
     def connect(self) -> ConnectResult:
         if self._api_key() is None:
-            self._last_status = Status.NOT_CONNECTED
+            self._statuses[self.ctx.account_id] = Status.NOT_CONNECTED
             return ConnectResult(status=Status.NOT_CONNECTED, message="No API key.")
 
         status = self._probe()
-        self._last_status = status
+        self._statuses[self.ctx.account_id] = status
         if status is Status.CONNECTED:
             return ConnectResult(status=status, message="Connected with the stored API key.")
         if status is Status.AUTH_EXPIRED:
@@ -136,16 +136,18 @@ class ApiKeyDemoPlugin(MCPPlugin):
 
     def ping(self) -> Status:
         if self._api_key() is None:
-            self._last_status = Status.NOT_CONNECTED
+            self._statuses[self.ctx.account_id] = Status.NOT_CONNECTED
             return Status.NOT_CONNECTED
 
         probe = self._probe()
         if probe is Status.AUTH_EXPIRED:
-            self._last_status = Status.AUTH_EXPIRED
+            self._statuses[self.ctx.account_id] = Status.AUTH_EXPIRED
             return Status.AUTH_EXPIRED
-        if probe is Status.CONNECTED and self._last_status is Status.CONNECTED:
+        if probe is Status.CONNECTED and self._statuses.get(
+            self.ctx.account_id, Status.NOT_CONNECTED
+        ) is Status.CONNECTED:
             return Status.CONNECTED
-        self._last_status = Status.NOT_CONNECTED
+        self._statuses[self.ctx.account_id] = Status.NOT_CONNECTED
         return Status.NOT_CONNECTED
 
     def invoke_tool(self, name: str, args: dict[str, Any]) -> ToolResult:
@@ -206,7 +208,9 @@ class ApiKeyDemoPlugin(MCPPlugin):
         return ToolResult.success(
             {
                 "mode": AuthMode.API_KEY.value,
-                "connected": key is not None and self._last_status is Status.CONNECTED,
+                "connected": key is not None and self._statuses.get(
+                    self.ctx.account_id, Status.NOT_CONNECTED
+                ) is Status.CONNECTED,
                 "credential_present": key is not None,
             }
         )

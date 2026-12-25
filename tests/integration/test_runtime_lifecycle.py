@@ -28,7 +28,7 @@ from custom_mcp.main import create_app
 from custom_mcp.plugins.host import PluginHost
 from custom_mcp.plugins.loader import PluginLoader
 from custom_mcp.storage.manager import StorageManager
-from custom_mcp.storage.redis_client import AsyncRedis, SyncRedis
+from custom_mcp.storage.state import AsyncStateStore, StateStore
 from tests.helpers import (
     TEST_BASE_URL,
     TEST_SECRET,
@@ -271,7 +271,7 @@ class FixturePlugin(MCPPlugin):
 
 
 async def test_invoke_tool_runs_on_a_worker_thread(
-    app: Starlette, life_client: httpx.AsyncClient, redis_async: AsyncRedis
+    app: Starlette, life_client: httpx.AsyncClient, state_async: AsyncStateStore
 ) -> None:
     response = await _import(
         life_client, make_runtime_zip("who", {"plugin.py": _THREAD_TOOL_SOURCE})
@@ -284,12 +284,12 @@ async def test_invoke_tool_runs_on_a_worker_thread(
     result = await app.state.plugin_host.call(runtime, "invoke_tool", "who", {})
     assert result.ok is True
     assert int(result.result["thread"]) != main_thread
-    stored = await redis_async.get("plugin:who:data:invoke_thread_id")
+    stored = await state_async.get("plugin:who:data:invoke_thread_id")
     assert stored is not None and int(stored) != main_thread
 
 
 async def test_constructor_and_import_run_on_worker_threads(
-    life_client: httpx.AsyncClient, redis_async: AsyncRedis
+    life_client: httpx.AsyncClient, state_async: AsyncStateStore
 ) -> None:
     response = await _import(life_client, fixture_cases()["constructor_thread_id"])
     assert response.status_code == 201
@@ -297,8 +297,8 @@ async def test_constructor_and_import_run_on_worker_threads(
     assert response.json()["load_state"] == "loaded"
 
     main_thread = threading.get_ident()
-    imported = await redis_async.get("plugin:thread-ids:data:import_thread_id")
-    constructed = await redis_async.get("plugin:thread-ids:data:constructor_thread_id")
+    imported = await state_async.get("plugin:thread-ids:data:import_thread_id")
+    constructed = await state_async.get("plugin:thread-ids:data:constructor_thread_id")
     assert imported is not None and int(imported) != main_thread
     assert constructed is not None and int(constructed) != main_thread
 
@@ -380,9 +380,9 @@ async def test_connect_error_keeps_plugin_loaded_with_tools(
 
 
 async def test_selected_stored_mode_reconnects_on_startup(
-    settings: Settings, redis_async: AsyncRedis, redis_sync: SyncRedis
+    settings: Settings, state_async: AsyncStateStore, state_sync: StateStore
 ) -> None:
-    first = create_app(settings=settings, redis_async=redis_async, redis_sync=redis_sync)
+    first = create_app(settings=settings, state_async=state_async, state_sync=state_sync)
     async with _running(first) as client:
         response = await _import(
             client,
@@ -397,37 +397,47 @@ async def test_selected_stored_mode_reconnects_on_startup(
         assert body["auth_mode"] is None
         assert body["status"] == "not_connected"
 
-    assert await redis_async.get("plugin:apikey:data:connects") is None
+    assert await state_async.get("plugin:apikey:data:connects") is None
 
-    meta = await redis_async.get("core:plugin:apikey:meta")
+    meta = await state_async.get("core:plugin:apikey:meta")
     assert meta is not None
     parsed = json.loads(meta)
     parsed["auth_mode"] = "api_key"
-    await redis_async.set("core:plugin:apikey:meta", json.dumps(parsed))
+    await state_async.set("core:plugin:apikey:meta", json.dumps(parsed))
 
-    second = create_app(settings=settings, redis_async=redis_async, redis_sync=redis_sync)
+    second = create_app(settings=settings, state_async=state_async, state_sync=state_sync)
     async with _running(second) as client:
+        detail = await _detail(client, "apikey")
+        assert detail["load_state"] == "unloaded"
+        assert detail["auth_mode"] == "api_key"
+        loaded = await second.state.plugin_manager.ensure_loaded("apikey")
+        assert loaded is not None and loaded.instance is not None
         detail = await _detail(client, "apikey")
     assert detail["load_state"] == "loaded"
     assert detail["auth_mode"] == "api_key"
     assert detail["status"] == "connected"
     # Connect used the already-stored selected mode with no credential submission.
-    assert await redis_async.get("plugin:apikey:data:connects") == "1"
+    assert await state_async.get("plugin:apikey:data:connects") == "1"
 
 
 async def test_startup_reloads_and_auto_connects_none(
-    settings: Settings, redis_async: AsyncRedis, redis_sync: SyncRedis
+    settings: Settings, state_async: AsyncStateStore, state_sync: StateStore
 ) -> None:
-    first = create_app(settings=settings, redis_async=redis_async, redis_sync=redis_sync)
+    first = create_app(settings=settings, state_async=state_async, state_sync=state_sync)
     async with _running(first) as client:
         assert (await _import(client, build_hello_zip())).status_code == 201
 
-    second = create_app(settings=settings, redis_async=redis_async, redis_sync=redis_sync)
+    second = create_app(settings=settings, state_async=state_async, state_sync=state_sync)
     async with _running(second) as client:
+        detail = await _detail(client, "hello")
+        assert detail["load_state"] == "unloaded"
+        assert detail["status"] == "connected"
+        assert _tool_names(detail) == {"echo", "add"}
+        loaded = await second.state.plugin_manager.ensure_loaded("hello")
+        assert loaded is not None and loaded.instance is not None
         detail = await _detail(client, "hello")
     assert detail["load_state"] == "loaded"
     assert detail["status"] == "connected"
-    assert _tool_names(detail) == {"echo", "add"}
 
 
 # --- reload -----------------------------------------------------------------
@@ -490,7 +500,7 @@ async def test_concurrent_reloads_serialize(
 
 
 async def test_replace_load_failure_rolls_back_old_package(
-    life_client: httpx.AsyncClient, settings: Settings, redis_async: AsyncRedis
+    life_client: httpx.AsyncClient, settings: Settings, state_async: AsyncStateStore
 ) -> None:
     hello_bytes = build_hello_zip()
     assert (await _import(life_client, hello_bytes)).status_code == 201
@@ -508,7 +518,7 @@ async def test_replace_load_failure_rolls_back_old_package(
     assert detail["manifest"]["version"] == "1.0.0"
     assert _tool_names(detail) == {"echo", "add"}
     assert detail["status"] == "connected"
-    meta = await redis_async.get("core:plugin:hello:meta")
+    meta = await state_async.get("core:plugin:hello:meta")
     assert meta is not None
     assert '"version":"1.0.0"' in meta
 
@@ -535,7 +545,7 @@ async def test_remove_calls_shutdown_not_on_disconnect(
 
 
 async def test_shutdown_is_bounded_by_host_timeout(
-    settings: Settings, redis_async: AsyncRedis, redis_sync: SyncRedis
+    settings: Settings, state_async: AsyncStateStore, state_sync: StateStore
 ) -> None:
     from custom_mcp.plugins.host import PluginHost
 
@@ -548,8 +558,8 @@ async def test_shutdown_is_bounded_by_host_timeout(
     )
     app = create_app(
         settings=settings,
-        redis_async=redis_async,
-        redis_sync=redis_sync,
+        state_async=state_async,
+        state_sync=state_sync,
         plugin_host=host,
     )
     started = time.monotonic()
@@ -607,13 +617,13 @@ async def test_reload_and_logs_require_known_slug(
 
 
 async def test_detail_redacts_last_error(
-    life_client: httpx.AsyncClient, redis_async: AsyncRedis
+    life_client: httpx.AsyncClient, state_async: AsyncStateStore
 ) -> None:
     await _import(life_client, build_hello_zip())
-    await redis_async.set("plugin:hello:secret:token", json.dumps("topsecretvalue"))
-    meta = json.loads(await redis_async.get("core:plugin:hello:meta") or "{}")
+    await state_async.set("plugin:hello:secret:token", json.dumps("topsecretvalue"))
+    meta = json.loads(await state_async.get("core:plugin:hello:meta") or "{}")
     meta["last_error"] = "upstream said topsecretvalue"
-    await redis_async.set("core:plugin:hello:meta", json.dumps(meta))
+    await state_async.set("core:plugin:hello:meta", json.dumps(meta))
 
     detail = await _detail(life_client, "hello")
     assert detail["last_error"] is not None
@@ -624,14 +634,14 @@ async def test_detail_redacts_last_error(
 async def test_redactor_failure_never_leaks_original(
     app: Starlette,
     life_client: httpx.AsyncClient,
-    redis_async: AsyncRedis,
+    state_async: AsyncStateStore,
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
     await _import(life_client, build_hello_zip())
-    await redis_async.set("plugin:hello:secret:token", json.dumps("topsecretvalue"))
-    meta = json.loads(await redis_async.get("core:plugin:hello:meta") or "{}")
+    await state_async.set("plugin:hello:secret:token", json.dumps("topsecretvalue"))
+    meta = json.loads(await state_async.get("core:plugin:hello:meta") or "{}")
     meta["last_error"] = "leak topsecretvalue"
-    await redis_async.set("core:plugin:hello:meta", json.dumps(meta))
+    await state_async.set("core:plugin:hello:meta", json.dumps(meta))
     app.state.plugin_manager._records["hello"].load_error = "raw topsecretvalue"
 
     async def boom(slug: str, message: str) -> str:
@@ -709,6 +719,12 @@ async def test_startup_cancellation_leaves_loaded_runtimes_discoverable(
         make_runtime_zip("beta", {"plugin.py": _MARKER_SOURCE})
     )
 
+    manager = app.state.plugin_manager
+    await manager.startup()
+    await manager.ensure_loaded("alpha")
+    alpha_module = sys.modules.get("mcp_plugin_alpha.plugin")
+    assert alpha_module is not None
+
     loader = app.state.plugin_loader
     original = loader.load
 
@@ -718,17 +734,13 @@ async def test_startup_cancellation_leaves_loaded_runtimes_discoverable(
         return await original(runtime, package_dir, **kwargs)
 
     monkeypatch.setattr(loader, "load", flaky)
-    manager = app.state.plugin_manager
-
     with pytest.raises(asyncio.CancelledError):
-        await manager.startup()
+        await manager.ensure_loaded("beta")
 
     assert manager.runtime_for("alpha") is not None
-    module = sys.modules.get("mcp_plugin_alpha.plugin")
-    assert module is not None
-    # The partially started runtime is discoverable and cleaned by shutdown.
+    assert manager.runtime_for("beta") is not None
     await manager.shutdown_all()
-    assert getattr(module, "MARKERS", None) == ["shutdown"]
+    assert getattr(alpha_module, "MARKERS", None) == ["shutdown"]
     assert "mcp_plugin_alpha" not in sys.modules
 
 
@@ -736,7 +748,7 @@ async def test_startup_cancellation_leaves_loaded_runtimes_discoverable(
 
 
 async def test_injected_host_not_closed_by_lifespan(
-    settings: Settings, redis_async: AsyncRedis, redis_sync: SyncRedis
+    settings: Settings, state_async: AsyncStateStore, state_sync: StateStore
 ) -> None:
     recorded = {"closed": 0}
 
@@ -748,8 +760,8 @@ async def test_injected_host_not_closed_by_lifespan(
     host = Tracked()
     app = create_app(
         settings=settings,
-        redis_async=redis_async,
-        redis_sync=redis_sync,
+        state_async=state_async,
+        state_sync=state_sync,
         plugin_host=host,
     )
     async with app.router.lifespan_context(app):
@@ -762,8 +774,8 @@ async def test_injected_host_not_closed_by_lifespan(
 async def test_owned_host_closed_once_on_shutdown(
     monkeypatch: pytest.MonkeyPatch,
     settings: Settings,
-    redis_async: AsyncRedis,
-    redis_sync: SyncRedis,
+    state_async: AsyncStateStore,
+    state_sync: StateStore,
 ) -> None:
     recorded = {"closed": 0}
 
@@ -773,81 +785,61 @@ async def test_owned_host_closed_once_on_shutdown(
             await super().aclose()
 
     monkeypatch.setattr("custom_mcp.main.PluginHost", Tracked)
-    app = create_app(settings=settings, redis_async=redis_async, redis_sync=redis_sync)
+    app = create_app(settings=settings, state_async=state_async, state_sync=state_sync)
     async with app.router.lifespan_context(app):
         pass
     assert recorded["closed"] == 1
 
 
-class _MemAsyncRedis:
-    """Minimal app-owned async redis double for lifespan/cleanup tests."""
+def _owned_store_factory(monkeypatch: pytest.MonkeyPatch) -> dict[str, bool]:
+    state = {"closed": False}
+    from custom_mcp.storage.state import create_state_store as real_create
 
-    def __init__(self, *, fail_ping: bool = False) -> None:
-        self.fail_ping = fail_ping
-        self.closed = False
-        self.sets: dict[str, set[str]] = {}
+    def factory(data_dir: str, *, master_key: str, result_max_bytes: int = 0) -> StateStore:
+        store = real_create(
+            data_dir, master_key=master_key, result_max_bytes=result_max_bytes
+        )
+        original_close = store.close
 
-    async def ping(self) -> bool:
-        if self.fail_ping:
-            raise ConnectionError("redis is down")
-        return True
+        def tracked_close() -> None:
+            state["closed"] = True
+            original_close()
 
-    async def smembers(self, name: str) -> set[str]:
-        return set(self.sets.get(name, set()))
+        store.close = tracked_close  # type: ignore[method-assign]
+        return store
 
-    async def sadd(self, name: str, *values: str) -> int:
-        self.sets.setdefault(name, set()).update(values)
-        return len(values)
-
-    async def srem(self, name: str, *values: str) -> int:
-        self.sets.get(name, set()).difference_update(values)
-        return 0
-
-    async def aclose(self) -> None:
-        self.closed = True
-
-
-class _MemSyncRedis:
-    def __init__(self) -> None:
-        self.closed = False
-
-    def close(self) -> None:
-        self.closed = True
+    monkeypatch.setattr("custom_mcp.main.create_state_store", factory)
+    return state
 
 
 async def test_owned_host_closed_on_startup_failure(
     monkeypatch: pytest.MonkeyPatch, settings: Settings
 ) -> None:
     recorded = {"closed": 0}
+    closed = _owned_store_factory(monkeypatch)
 
     class Tracked(PluginHost):
         async def aclose(self) -> None:
             recorded["closed"] += 1
             await super().aclose()
 
-    async_redis = _MemAsyncRedis(fail_ping=True)
-    sync_redis = _MemSyncRedis()
-    monkeypatch.setattr("custom_mcp.main.PluginHost", Tracked)
-    monkeypatch.setattr("custom_mcp.main.create_async_redis", lambda url, **kw: async_redis)
-    monkeypatch.setattr("custom_mcp.main.create_sync_redis", lambda url, **kw: sync_redis)
+    async def failing_ping(self: AsyncStateStore) -> bool:
+        raise ConnectionError("state down")
 
+    monkeypatch.setattr("custom_mcp.main.PluginHost", Tracked)
+    monkeypatch.setattr(AsyncStateStore, "ping", failing_ping)
     app = create_app(settings=settings)
     with pytest.raises(ConnectionError):
         async with app.router.lifespan_context(app):
             pass
     assert recorded["closed"] == 1
-    assert async_redis.closed is True
-    assert sync_redis.closed is True
+    assert closed["closed"] is True
 
 
 async def test_lifespan_cleanup_survives_cancelled_shutdown(
     monkeypatch: pytest.MonkeyPatch, settings: Settings
 ) -> None:
-    async_redis = _MemAsyncRedis()
-    sync_redis = _MemSyncRedis()
-    monkeypatch.setattr("custom_mcp.main.create_async_redis", lambda url, **kw: async_redis)
-    monkeypatch.setattr("custom_mcp.main.create_sync_redis", lambda url, **kw: sync_redis)
-
+    closed = _owned_store_factory(monkeypatch)
     app = create_app(settings=settings)
     manager = app.state.plugin_manager
 
@@ -859,16 +851,14 @@ async def test_lifespan_cleanup_survives_cancelled_shutdown(
     with pytest.raises(asyncio.CancelledError):
         async with app.router.lifespan_context(app):
             pass
-    # Redis cleanup still ran despite the cancelled shutdown.
-    assert async_redis.closed is True
-    assert sync_redis.closed is True
+    assert closed["closed"] is True
 
 
 # --- loader timeout wiring --------------------------------------------------
 
 
 def test_loader_uses_configured_timeout(
-    monkeypatch: pytest.MonkeyPatch, redis_async: AsyncRedis, redis_sync: SyncRedis
+    monkeypatch: pytest.MonkeyPatch, state_async: AsyncStateStore, state_sync: StateStore
 ) -> None:
     captured: dict[str, Any] = {}
 
@@ -881,8 +871,8 @@ def test_loader_uses_configured_timeout(
     host = PluginHost()
     create_app(
         settings=settings,
-        redis_async=redis_async,
-        redis_sync=redis_sync,
+        state_async=state_async,
+        state_sync=state_sync,
         plugin_host=host,
     )
     assert captured.get("load_timeout") == 7.0
@@ -896,12 +886,10 @@ async def test_startup_cancel_during_connect_keeps_runtime_for_shutdown(
 ) -> None:
     packages = Path(settings.DATA_DIR) / "packages"
     packages.mkdir(parents=True, exist_ok=True)
-    (packages / "alpha.zip").write_bytes(
-        make_runtime_zip("alpha", {"plugin.py": _MARKER_SOURCE})
-    )
-    (packages / "beta.zip").write_bytes(
-        make_runtime_zip("beta", {"plugin.py": _MARKER_SOURCE})
-    )
+    for slug in ("alpha", "beta"):
+        (packages / f"{slug}.zip").write_bytes(
+            make_runtime_zip(slug, {"plugin.py": _MARKER_SOURCE})
+        )
 
     host = app.state.plugin_host
     original_call = host.call
@@ -916,14 +904,15 @@ async def test_startup_cancel_during_connect_keeps_runtime_for_shutdown(
 
     monkeypatch.setattr(host, "call", gated)
     manager = app.state.plugin_manager
+    await manager.startup()
+    await manager.ensure_loaded("alpha")
 
-    task = asyncio.create_task(manager.startup())
+    task = asyncio.create_task(manager.ensure_loaded("beta"))
     await asyncio.wait_for(ready.wait(), timeout=5)
     task.cancel()
     with pytest.raises(asyncio.CancelledError):
         await task
 
-    # beta's runtime was registered before connect, so shutdown can find it.
     assert manager.runtime_for("beta") is not None
     alpha_module = sys.modules.get("mcp_plugin_alpha.plugin")
     beta_module = sys.modules.get("mcp_plugin_beta.plugin")
@@ -942,8 +931,7 @@ async def test_startup_cancel_during_connect_keeps_runtime_for_shutdown(
 async def test_lifespan_external_cancel_during_shutdown_still_cleans(
     monkeypatch: pytest.MonkeyPatch, settings: Settings
 ) -> None:
-    async_redis = _MemAsyncRedis()
-    sync_redis = _MemSyncRedis()
+    closed = _owned_store_factory(monkeypatch)
     recorded = {"closed": 0}
 
     class Tracked(PluginHost):
@@ -952,9 +940,6 @@ async def test_lifespan_external_cancel_during_shutdown_still_cleans(
             await super().aclose()
 
     monkeypatch.setattr("custom_mcp.main.PluginHost", Tracked)
-    monkeypatch.setattr("custom_mcp.main.create_async_redis", lambda url, **kw: async_redis)
-    monkeypatch.setattr("custom_mcp.main.create_sync_redis", lambda url, **kw: sync_redis)
-
     app = create_app(settings=settings)
     manager = app.state.plugin_manager
     entered = asyncio.Event()
@@ -976,8 +961,7 @@ async def test_lifespan_external_cancel_during_shutdown_still_cleans(
         await exit_task
 
     assert recorded["closed"] == 1
-    assert async_redis.closed is True
-    assert sync_redis.closed is True
+    assert closed["closed"] is True
 
 
 # --- candidate storage transaction (defect 1) -------------------------------
@@ -1090,14 +1074,14 @@ class FixturePlugin(MCPPlugin):
 
 
 async def test_replace_candidate_writes_are_discarded_on_load_failure(
-    app: Starlette, settings: Settings, life_client: httpx.AsyncClient, redis_async: AsyncRedis
+    app: Starlette, settings: Settings, life_client: httpx.AsyncClient, state_async: AsyncStateStore
 ) -> None:
     assert (
         await _import(life_client, make_runtime_zip("cand", {"plugin.py": _V1_SOURCE}))
     ).status_code == 201
-    await redis_async.set("plugin:cand:data:counter", json.dumps(7))
-    await redis_async.set("plugin:cand:secret:token", json.dumps("original"))
-    await redis_async.set("plugin:cand:data:temp", json.dumps("t"), ex=600)
+    await state_async.set("plugin:cand:data:counter", json.dumps(7))
+    await state_async.set("plugin:cand:secret:token", json.dumps("original"))
+    await state_async.set("plugin:cand:data:temp", json.dumps("t"), ex=600)
     package_path = Path(settings.DATA_DIR) / "packages" / "cand.zip"
     old_bytes = package_path.read_bytes()
     manager = app.state.plugin_manager
@@ -1113,11 +1097,11 @@ async def test_replace_candidate_writes_are_discarded_on_load_failure(
     assert response.json()["error"]["code"] == "invalid_plugin"
 
     # Staged candidate writes never reached live storage.
-    assert await redis_async.get("plugin:cand:data:counter") == json.dumps(7)
-    assert await redis_async.get("plugin:cand:secret:token") == json.dumps("original")
-    assert await redis_async.get("plugin:cand:secret:staged") is None
-    assert await redis_async.get("plugin:cand:data:shutdown_marker") is None
-    assert await redis_async.ttl("plugin:cand:data:temp") > 0
+    assert await state_async.get("plugin:cand:data:counter") == json.dumps(7)
+    assert await state_async.get("plugin:cand:secret:token") == json.dumps("original")
+    assert await state_async.get("plugin:cand:secret:staged") is None
+    assert await state_async.get("plugin:cand:data:shutdown_marker") is None
+    assert await state_async.ttl("plugin:cand:data:temp") > 0
 
     # Old files, runtime and metadata are preserved.
     assert package_path.read_bytes() == old_bytes
@@ -1134,14 +1118,14 @@ async def test_replace_candidate_writes_are_discarded_on_load_failure(
 
 
 async def test_replace_commit_applies_delta_and_preserves_untouched(
-    app: Starlette, settings: Settings, life_client: httpx.AsyncClient, redis_async: AsyncRedis
+    app: Starlette, settings: Settings, life_client: httpx.AsyncClient, state_async: AsyncStateStore
 ) -> None:
     assert (
         await _import(life_client, make_runtime_zip("cand", {"plugin.py": _V1_SOURCE}))
     ).status_code == 201
-    await redis_async.set("plugin:cand:data:counter", json.dumps(7))
-    await redis_async.set("plugin:cand:secret:token", json.dumps("original"))
-    await redis_async.set("plugin:cand:data:temp", json.dumps("t"), ex=600)
+    await state_async.set("plugin:cand:data:counter", json.dumps(7))
+    await state_async.set("plugin:cand:secret:token", json.dumps("original"))
+    await state_async.set("plugin:cand:data:temp", json.dumps("t"), ex=600)
     manager = app.state.plugin_manager
     old_runtime = manager.runtime_for("cand")
 
@@ -1154,12 +1138,12 @@ async def test_replace_commit_applies_delta_and_preserves_untouched(
     assert response.json()["load_state"] == "loaded"
 
     # Delta committed: touched key changed, untouched key + its TTL preserved.
-    assert await redis_async.get("plugin:cand:data:counter") == json.dumps(42)
-    assert await redis_async.get("plugin:cand:secret:token") == json.dumps("original")
-    assert await redis_async.get("plugin:cand:secret:token2") == json.dumps(
+    assert await state_async.get("plugin:cand:data:counter") == json.dumps(42)
+    assert await state_async.get("plugin:cand:secret:token") == json.dumps("original")
+    assert await state_async.get("plugin:cand:secret:token2") == json.dumps(
         "committed-secret"
     )
-    assert await redis_async.ttl("plugin:cand:data:temp") > 0
+    assert await state_async.ttl("plugin:cand:data:temp") > 0
 
     # Stable lock/semaphore survive the generation swap.
     new_runtime = manager.runtime_for("cand")
@@ -1170,7 +1154,7 @@ async def test_replace_commit_applies_delta_and_preserves_untouched(
 
 
 async def test_replace_connect_error_still_commits_upgrade(
-    life_client: httpx.AsyncClient, redis_async: AsyncRedis
+    life_client: httpx.AsyncClient, state_async: AsyncStateStore
 ) -> None:
     assert (
         await _import(life_client, make_runtime_zip("cand", {"plugin.py": _V1_SOURCE}))
@@ -1186,11 +1170,11 @@ async def test_replace_connect_error_still_commits_upgrade(
     assert body["load_state"] == "loaded"
     assert body["status"] == "error"
     # The upgrade committed despite the connection error.
-    assert await redis_async.get("plugin:cand:data:counter") == json.dumps(42)
+    assert await state_async.get("plugin:cand:data:counter") == json.dumps(42)
 
 
 async def test_replace_candidate_on_empty_prior_state(
-    life_client: httpx.AsyncClient, redis_async: AsyncRedis
+    life_client: httpx.AsyncClient, state_async: AsyncStateStore
 ) -> None:
     assert (
         await _import(life_client, make_runtime_zip("cand", {"plugin.py": _V1_SOURCE}))
@@ -1203,8 +1187,8 @@ async def test_replace_candidate_on_empty_prior_state(
     )
     assert response.status_code == 201
     assert response.json()["load_state"] == "loaded"
-    assert await redis_async.get("plugin:cand:data:counter") == json.dumps(35)
-    assert await redis_async.get("plugin:cand:secret:token2") == json.dumps(
+    assert await state_async.get("plugin:cand:data:counter") == json.dumps(35)
+    assert await state_async.get("plugin:cand:secret:token2") == json.dumps(
         "committed-secret"
     )
 
@@ -1275,15 +1259,15 @@ async def test_replace_commit_barrier_late_cancel_keeps_new_state(
     app: Starlette,
     settings: Settings,
     life_client: httpx.AsyncClient,
-    redis_async: AsyncRedis,
+    state_async: AsyncStateStore,
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
     assert (
         await _import(life_client, make_runtime_zip("cand", {"plugin.py": _V1_SOURCE}))
     ).status_code == 201
-    await redis_async.set("plugin:cand:data:counter", json.dumps(7))
-    await redis_async.set("plugin:cand:secret:token", json.dumps("original"))
-    await redis_async.set("plugin:cand:data:temp", json.dumps("t"), ex=600)
+    await state_async.set("plugin:cand:data:counter", json.dumps(7))
+    await state_async.set("plugin:cand:secret:token", json.dumps("original"))
+    await state_async.set("plugin:cand:data:temp", json.dumps("t"), ex=600)
 
     manager = app.state.plugin_manager
     old_runtime = manager.runtime_for("cand")
@@ -1323,9 +1307,9 @@ async def test_replace_commit_barrier_late_cancel_keeps_new_state(
     detail = await _detail(life_client, "cand")
     assert detail["load_state"] == "loaded"
     assert detail["manifest"]["version"] == "2.0.0"
-    assert await redis_async.get("plugin:cand:data:counter") == json.dumps(42)
-    assert await redis_async.get("plugin:cand:secret:token") == json.dumps("original")
-    assert await redis_async.ttl("plugin:cand:data:temp") > 0
+    assert await state_async.get("plugin:cand:data:counter") == json.dumps(42)
+    assert await state_async.get("plugin:cand:secret:token") == json.dumps("original")
+    assert await state_async.ttl("plugin:cand:data:temp") > 0
     assert (Path(settings.DATA_DIR) / "packages" / "cand.zip").read_bytes() == v2
 
     new_runtime = manager.runtime_for("cand")
@@ -1338,14 +1322,14 @@ async def test_replace_commit_barrier_late_cancel_keeps_new_state(
 async def test_replace_precommit_cancel_unloads_candidate_and_restores_old(
     app: Starlette,
     life_client: httpx.AsyncClient,
-    redis_async: AsyncRedis,
+    state_async: AsyncStateStore,
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
     assert (
         await _import(life_client, make_runtime_zip("cand", {"plugin.py": _V1_SOURCE}))
     ).status_code == 201
-    await redis_async.set("plugin:cand:data:counter", json.dumps(7))
-    await redis_async.set("plugin:cand:secret:token", json.dumps("original"))
+    await state_async.set("plugin:cand:data:counter", json.dumps(7))
+    await state_async.set("plugin:cand:secret:token", json.dumps("original"))
 
     manager = app.state.plugin_manager
     old_runtime = manager.runtime_for("cand")
@@ -1380,14 +1364,14 @@ async def test_replace_precommit_cancel_unloads_candidate_and_restores_old(
     detail = await _detail(life_client, "cand")
     assert detail["load_state"] == "loaded"
     assert detail["manifest"]["version"] == "1.0.0"
-    assert await redis_async.get("plugin:cand:data:counter") == json.dumps(7)
-    assert await redis_async.get("plugin:cand:secret:token") == json.dumps("original")
+    assert await state_async.get("plugin:cand:data:counter") == json.dumps(7)
+    assert await state_async.get("plugin:cand:secret:token") == json.dumps("original")
     restored = manager.runtime_for("cand")
     assert restored is not None and restored is not old_runtime
 
 
 async def test_replace_late_constructor_write_stays_detached(
-    settings: Settings, redis_async: AsyncRedis, redis_sync: SyncRedis
+    settings: Settings, state_async: AsyncStateStore, state_sync: StateStore
 ) -> None:
     host = PluginHost(
         worker_threads=4,
@@ -1399,8 +1383,8 @@ async def test_replace_late_constructor_write_stays_detached(
     loader = PluginLoader(host, load_timeout=0.1)
     app = create_app(
         settings=settings,
-        redis_async=redis_async,
-        redis_sync=redis_sync,
+        state_async=state_async,
+        state_sync=state_sync,
         plugin_host=host,
         plugin_loader=loader,
     )
@@ -1409,8 +1393,8 @@ async def test_replace_late_constructor_write_stays_detached(
             assert (
                 await _import(client, make_runtime_zip("cand", {"plugin.py": _V1_SOURCE}))
             ).status_code == 201
-            await redis_async.set("plugin:cand:data:counter", json.dumps(7))
-            await redis_async.set("plugin:cand:secret:token", json.dumps("original"))
+            await state_async.set("plugin:cand:data:counter", json.dumps(7))
+            await state_async.set("plugin:cand:secret:token", json.dumps("original"))
             manager = app.state.plugin_manager
             old_runtime = manager.runtime_for("cand")
             assert old_runtime is not None
@@ -1426,8 +1410,8 @@ async def test_replace_late_constructor_write_stays_detached(
             assert await host.wait_for_idle("cand", timeout=5) is True
 
             # Its staged write never reached live storage; old state intact.
-            assert await redis_async.get("plugin:cand:data:counter") == json.dumps(7)
-            assert await redis_async.get("plugin:cand:secret:token") == json.dumps(
+            assert await state_async.get("plugin:cand:data:counter") == json.dumps(7)
+            assert await state_async.get("plugin:cand:secret:token") == json.dumps(
                 "original"
             )
             detail = await _detail(client, "cand")
@@ -1442,13 +1426,13 @@ async def test_replace_forward_cancel_during_old_unload_restores_old(
     app: Starlette,
     settings: Settings,
     life_client: httpx.AsyncClient,
-    redis_async: AsyncRedis,
+    state_async: AsyncStateStore,
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
     old_bytes = make_runtime_zip("cand", {"plugin.py": _V1_SOURCE})
     assert (await _import(life_client, old_bytes)).status_code == 201
-    await redis_async.set("plugin:cand:data:counter", json.dumps(7))
-    await redis_async.set("plugin:cand:secret:token", json.dumps("original"))
+    await state_async.set("plugin:cand:data:counter", json.dumps(7))
+    await state_async.set("plugin:cand:secret:token", json.dumps("original"))
 
     manager = app.state.plugin_manager
     old_runtime = manager.runtime_for("cand")
@@ -1485,8 +1469,8 @@ async def test_replace_forward_cancel_during_old_unload_restores_old(
     # The forward cancellation propagated: v2 was never committed, old intact.
     package_path = Path(settings.DATA_DIR) / "packages" / "cand.zip"
     assert package_path.read_bytes() == old_bytes
-    assert await redis_async.get("plugin:cand:data:counter") == json.dumps(7)
-    assert await redis_async.get("plugin:cand:secret:token") == json.dumps("original")
+    assert await state_async.get("plugin:cand:data:counter") == json.dumps(7)
+    assert await state_async.get("plugin:cand:secret:token") == json.dumps("original")
     detail = await _detail(life_client, "cand")
     assert detail["load_state"] == "loaded"
     assert detail["manifest"]["version"] == "1.0.0"
@@ -1497,12 +1481,12 @@ async def test_replace_forward_cancel_during_old_unload_restores_old(
 async def test_reload_forward_cancel_during_old_unload_restores_old(
     app: Starlette,
     life_client: httpx.AsyncClient,
-    redis_async: AsyncRedis,
+    state_async: AsyncStateStore,
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
     old_bytes = make_runtime_zip("cand", {"plugin.py": _V1_SOURCE})
     assert (await _import(life_client, old_bytes)).status_code == 201
-    await redis_async.set("plugin:cand:data:counter", json.dumps(7))
+    await state_async.set("plugin:cand:data:counter", json.dumps(7))
 
     manager = app.state.plugin_manager
     loader = app.state.plugin_loader
@@ -1530,7 +1514,7 @@ async def test_reload_forward_cancel_during_old_unload_restores_old(
     # No files changed; the old runtime is restored (slug stays loaded).
     detail = await _detail(life_client, "cand")
     assert detail["load_state"] == "loaded"
-    assert await redis_async.get("plugin:cand:data:counter") == json.dumps(7)
+    assert await state_async.get("plugin:cand:data:counter") == json.dumps(7)
     assert manager.runtime_for("cand") is not None
 
 
@@ -1538,13 +1522,13 @@ async def test_replace_forward_coincident_unload_cancel_restores_old(
     app: Starlette,
     settings: Settings,
     life_client: httpx.AsyncClient,
-    redis_async: AsyncRedis,
+    state_async: AsyncStateStore,
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
     old_bytes = make_runtime_zip("cand", {"plugin.py": _V1_SOURCE})
     assert (await _import(life_client, old_bytes)).status_code == 201
-    await redis_async.set("plugin:cand:data:counter", json.dumps(7))
-    await redis_async.set("plugin:cand:secret:token", json.dumps("original"))
+    await state_async.set("plugin:cand:data:counter", json.dumps(7))
+    await state_async.set("plugin:cand:secret:token", json.dumps("original"))
 
     manager = app.state.plugin_manager
     loader = app.state.plugin_loader
@@ -1570,8 +1554,8 @@ async def test_replace_forward_coincident_unload_cancel_restores_old(
     # v2 must not have committed: old ZIP/state/runtime intact.
     package_path = Path(settings.DATA_DIR) / "packages" / "cand.zip"
     assert package_path.read_bytes() == old_bytes
-    assert await redis_async.get("plugin:cand:data:counter") == json.dumps(7)
-    assert await redis_async.get("plugin:cand:secret:token") == json.dumps("original")
+    assert await state_async.get("plugin:cand:data:counter") == json.dumps(7)
+    assert await state_async.get("plugin:cand:secret:token") == json.dumps("original")
     detail = await _detail(life_client, "cand")
     assert detail["load_state"] == "loaded"
     assert detail["manifest"]["version"] == "1.0.0"
@@ -1581,12 +1565,12 @@ async def test_replace_forward_coincident_unload_cancel_restores_old(
 async def test_reload_forward_coincident_unload_cancel_restores_old(
     app: Starlette,
     life_client: httpx.AsyncClient,
-    redis_async: AsyncRedis,
+    state_async: AsyncStateStore,
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
     old_bytes = make_runtime_zip("cand", {"plugin.py": _V1_SOURCE})
     assert (await _import(life_client, old_bytes)).status_code == 201
-    await redis_async.set("plugin:cand:data:counter", json.dumps(7))
+    await state_async.set("plugin:cand:data:counter", json.dumps(7))
 
     manager = app.state.plugin_manager
     loader = app.state.plugin_loader
@@ -1607,15 +1591,14 @@ async def test_reload_forward_coincident_unload_cancel_restores_old(
 
     detail = await _detail(life_client, "cand")
     assert detail["load_state"] == "loaded"
-    assert await redis_async.get("plugin:cand:data:counter") == json.dumps(7)
+    assert await state_async.get("plugin:cand:data:counter") == json.dumps(7)
     assert manager.runtime_for("cand") is not None
 
 
 async def test_lifespan_settle_records_coincident_cancel(
     monkeypatch: pytest.MonkeyPatch, settings: Settings
 ) -> None:
-    async_redis = _MemAsyncRedis()
-    sync_redis = _MemSyncRedis()
+    closed = _owned_store_factory(monkeypatch)
     recorded = {"closed": 0}
 
     class Tracked(PluginHost):
@@ -1624,17 +1607,12 @@ async def test_lifespan_settle_records_coincident_cancel(
             await super().aclose()
 
     monkeypatch.setattr("custom_mcp.main.PluginHost", Tracked)
-    monkeypatch.setattr("custom_mcp.main.create_async_redis", lambda url, **kw: async_redis)
-    monkeypatch.setattr("custom_mcp.main.create_sync_redis", lambda url, **kw: sync_redis)
-
     app = create_app(settings=settings)
     manager = app.state.plugin_manager
     loop = asyncio.get_running_loop()
     holder: dict[str, asyncio.Task[Any]] = {}
 
     async def cleanup_coincident() -> None:
-        # Inner coroutine returns immediately; schedule the parent's cancel so it
-        # lands exactly as the task becomes ready (the flag-before-done case).
         loop.call_soon(holder["task"].cancel)
 
     monkeypatch.setattr(manager, "shutdown_all", cleanup_coincident)
@@ -1646,10 +1624,8 @@ async def test_lifespan_settle_records_coincident_cancel(
     with pytest.raises(asyncio.CancelledError):
         await exit_task
 
-    # Cancellation was recorded, and all owned cleanup still completed.
     assert recorded["closed"] == 1
-    assert async_redis.closed is True
-    assert sync_redis.closed is True
+    assert closed["closed"] is True
 
 
 # --- receipt-specific unknown / reconciled commit outcomes ------------------
@@ -1695,14 +1671,14 @@ async def test_replace_commit_unknown_preserves_both_and_blocks(
     app: Starlette,
     settings: Settings,
     life_client: httpx.AsyncClient,
-    redis_async: AsyncRedis,
-    redis_sync: SyncRedis,
+    state_async: AsyncStateStore,
+    state_sync: StateStore,
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
     old_bytes = make_runtime_zip("cand", {"plugin.py": _V1_SOURCE})
     assert (await _import(life_client, old_bytes)).status_code == 201
-    await redis_async.set("plugin:cand:data:counter", json.dumps(7))
-    await redis_async.set("plugin:cand:secret:token", json.dumps("original"))
+    await state_async.set("plugin:cand:data:counter", json.dumps(7))
+    await state_async.set("plugin:cand:secret:token", json.dumps("original"))
 
     manager = app.state.plugin_manager
     storage = app.state.plugin_storage
@@ -1710,10 +1686,10 @@ async def test_replace_commit_unknown_preserves_both_and_blocks(
     def pending_apply(commit_id: str, sets: Any, deletes: Any) -> str:
         # Simulate a durable pending receipt plus a partial live write, then lose
         # the reply entirely (no readable outcome).
-        redis_sync.set(
+        state_sync.set(
             StorageManager.receipt_key(commit_id), f"{commit_id}:pending", ex=600
         )
-        redis_sync.set("plugin:cand:data:partial", "1")
+        state_sync.set("plugin:cand:data:partial", "1")
         raise RuntimeError("simulated transport failure")
 
     monkeypatch.setattr(storage, "apply_delta", pending_apply)
@@ -1745,7 +1721,7 @@ async def test_replace_commit_unknown_preserves_both_and_blocks(
     assert runtime is not None
     assert runtime.status.value == "error"
     runtime.context.storage.set("post_unknown_probe", 1)
-    assert await redis_async.get("plugin:cand:data:post_unknown_probe") is None
+    assert await state_async.get("plugin:cand:data:post_unknown_probe") is None
 
     # Same-slug lifecycle is blocked (generic 500); other plugins unaffected.
     assert (
@@ -1762,7 +1738,7 @@ async def test_replace_commit_unknown_preserves_both_and_blocks(
 
     # Startup sees the pending journal before cleanup/load and blocks; old bytes
     # are retained.
-    second = create_app(settings=settings, redis_async=redis_async, redis_sync=redis_sync)
+    second = create_app(settings=settings, state_async=state_async, state_sync=state_sync)
     with pytest.raises(RuntimeError):
         async with _running(second):
             pass
@@ -1773,14 +1749,14 @@ async def test_replace_loss_reply_committed_reconciles_success(
     app: Starlette,
     settings: Settings,
     life_client: httpx.AsyncClient,
-    redis_async: AsyncRedis,
+    state_async: AsyncStateStore,
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
     old_bytes = make_runtime_zip("cand", {"plugin.py": _V1_SOURCE})
     assert (await _import(life_client, old_bytes)).status_code == 201
-    await redis_async.set("plugin:cand:data:counter", json.dumps(7))
-    await redis_async.set("plugin:cand:secret:token", json.dumps("original"))
-    await redis_async.set("plugin:cand:data:temp", json.dumps("t"), ex=600)
+    await state_async.set("plugin:cand:data:counter", json.dumps(7))
+    await state_async.set("plugin:cand:secret:token", json.dumps("original"))
+    await state_async.set("plugin:cand:data:temp", json.dumps("t"), ex=600)
 
     storage = app.state.plugin_storage
     original_apply = storage.apply_delta
@@ -1797,9 +1773,9 @@ async def test_replace_loss_reply_committed_reconciles_success(
     response = await _import(life_client, v2, mode="replace")
     assert response.status_code == 201
     assert response.json()["manifest"]["version"] == "2.0.0"
-    assert await redis_async.get("plugin:cand:data:counter") == json.dumps(42)
-    assert await redis_async.get("plugin:cand:secret:token") == json.dumps("original")
-    assert await redis_async.ttl("plugin:cand:data:temp") > 0
+    assert await state_async.get("plugin:cand:data:counter") == json.dumps(42)
+    assert await state_async.get("plugin:cand:secret:token") == json.dumps("original")
+    assert await state_async.ttl("plugin:cand:data:temp") > 0
     assert _pending_dirs(settings) == []
 
 
@@ -1807,13 +1783,13 @@ async def test_replace_rolled_back_commit_keeps_old(
     app: Starlette,
     settings: Settings,
     life_client: httpx.AsyncClient,
-    redis_async: AsyncRedis,
+    state_async: AsyncStateStore,
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
     old_bytes = make_runtime_zip("cand", {"plugin.py": _V1_SOURCE})
     assert (await _import(life_client, old_bytes)).status_code == 201
-    await redis_async.set("plugin:cand:data:counter", json.dumps(7))
-    await redis_async.set("plugin:cand:secret:token", json.dumps("original"))
+    await state_async.set("plugin:cand:data:counter", json.dumps(7))
+    await state_async.set("plugin:cand:secret:token", json.dumps("original"))
 
     storage = app.state.plugin_storage
 
@@ -1829,8 +1805,8 @@ async def test_replace_rolled_back_commit_keeps_old(
     assert response.status_code == 500
     package_path = Path(settings.DATA_DIR) / "packages" / "cand.zip"
     assert package_path.read_bytes() == old_bytes
-    assert await redis_async.get("plugin:cand:data:counter") == json.dumps(7)
-    assert await redis_async.get("plugin:cand:secret:token") == json.dumps("original")
+    assert await state_async.get("plugin:cand:data:counter") == json.dumps(7)
+    assert await state_async.get("plugin:cand:secret:token") == json.dumps("original")
     detail = await _detail(life_client, "cand")
     assert detail["load_state"] == "loaded"
     assert detail["manifest"]["version"] == "1.0.0"
@@ -1844,14 +1820,14 @@ async def test_queued_remove_behind_uncertain_replace_is_blocked(
     app: Starlette,
     settings: Settings,
     life_client: httpx.AsyncClient,
-    redis_async: AsyncRedis,
-    redis_sync: SyncRedis,
+    state_async: AsyncStateStore,
+    state_sync: StateStore,
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
     old_bytes = make_runtime_zip("cand", {"plugin.py": _V1_SOURCE})
     assert (await _import(life_client, old_bytes)).status_code == 201
-    await redis_async.set("plugin:cand:data:counter", json.dumps(7))
-    await redis_async.set("plugin:cand:secret:token", json.dumps("original"))
+    await state_async.set("plugin:cand:data:counter", json.dumps(7))
+    await state_async.set("plugin:cand:secret:token", json.dumps("original"))
 
     manager = app.state.plugin_manager
     storage = app.state.plugin_storage
@@ -1863,7 +1839,7 @@ async def test_queued_remove_behind_uncertain_replace_is_blocked(
         loop.call_soon_threadsafe(entered.set)
         if not release.wait(timeout=10):
             raise RuntimeError("commit barrier was not released")
-        redis_sync.set(
+        state_sync.set(
             StorageManager.receipt_key(commit_id), f"{commit_id}:pending", ex=600
         )
         raise RuntimeError("simulated transport failure")
@@ -1906,22 +1882,22 @@ async def test_queued_remove_behind_uncertain_replace_is_blocked(
     assert (pending[0] / "old.zip").read_bytes() == old_bytes
     assert (Path(settings.DATA_DIR) / "plugins" / "cand").is_dir()
     assert (Path(settings.DATA_DIR) / "packages" / "cand.zip").read_bytes() == v2
-    assert await redis_async.get("plugin:cand:data:counter") == json.dumps(7)
-    assert await redis_async.get("plugin:cand:secret:token") == json.dumps("original")
+    assert await state_async.get("plugin:cand:data:counter") == json.dumps(7)
+    assert await state_async.get("plugin:cand:secret:token") == json.dumps("original")
 
 
 async def test_queued_reload_behind_uncertain_replace_is_blocked(
     app: Starlette,
     settings: Settings,
     life_client: httpx.AsyncClient,
-    redis_async: AsyncRedis,
-    redis_sync: SyncRedis,
+    state_async: AsyncStateStore,
+    state_sync: StateStore,
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
     old_bytes = make_runtime_zip("cand", {"plugin.py": _V1_SOURCE})
     assert (await _import(life_client, old_bytes)).status_code == 201
-    await redis_async.set("plugin:cand:data:counter", json.dumps(7))
-    await redis_async.set("plugin:cand:secret:token", json.dumps("original"))
+    await state_async.set("plugin:cand:data:counter", json.dumps(7))
+    await state_async.set("plugin:cand:secret:token", json.dumps("original"))
 
     manager = app.state.plugin_manager
     storage = app.state.plugin_storage
@@ -1933,7 +1909,7 @@ async def test_queued_reload_behind_uncertain_replace_is_blocked(
         loop.call_soon_threadsafe(entered.set)
         if not release.wait(timeout=10):
             raise RuntimeError("commit barrier was not released")
-        redis_sync.set(
+        state_sync.set(
             StorageManager.receipt_key(commit_id), f"{commit_id}:pending", ex=600
         )
         raise RuntimeError("simulated transport failure")
@@ -1972,27 +1948,27 @@ async def test_queued_reload_behind_uncertain_replace_is_blocked(
     assert len(pending) == 1
     assert (pending[0] / "old.zip").read_bytes() == old_bytes
     assert (Path(settings.DATA_DIR) / "plugins" / "cand").is_dir()
-    assert await redis_async.get("plugin:cand:data:counter") == json.dumps(7)
-    assert await redis_async.get("plugin:cand:secret:token") == json.dumps("original")
+    assert await state_async.get("plugin:cand:data:counter") == json.dumps(7)
+    assert await state_async.get("plugin:cand:secret:token") == json.dumps("original")
 
 
 async def test_reload_uncertain_preserves_old_extraction_and_blocks(
     app: Starlette,
     settings: Settings,
     life_client: httpx.AsyncClient,
-    redis_async: AsyncRedis,
-    redis_sync: SyncRedis,
+    state_async: AsyncStateStore,
+    state_sync: StateStore,
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
     old_bytes = make_runtime_zip("cand", {"plugin.py": _V1_SOURCE})
     assert (await _import(life_client, old_bytes)).status_code == 201
-    await redis_async.set("plugin:cand:data:counter", json.dumps(7))
-    await redis_async.set("plugin:cand:secret:token", json.dumps("original"))
+    await state_async.set("plugin:cand:data:counter", json.dumps(7))
+    await state_async.set("plugin:cand:secret:token", json.dumps("original"))
 
     storage = app.state.plugin_storage
 
     def pending_apply(commit_id: str, sets: Any, deletes: Any) -> str:
-        redis_sync.set(
+        state_sync.set(
             StorageManager.receipt_key(commit_id), f"{commit_id}:pending", ex=600
         )
         raise RuntimeError("simulated transport failure")
@@ -2018,8 +1994,8 @@ async def test_reload_uncertain_preserves_old_extraction_and_blocks(
     # Both generations survive: the new extraction stays live and the old
     # extraction lives on inside the pending journal.
     assert (Path(settings.DATA_DIR) / "plugins" / "cand" / "plugin.py").is_file()
-    assert await redis_async.get("plugin:cand:data:counter") == json.dumps(7)
-    assert await redis_async.get("plugin:cand:secret:token") == json.dumps("original")
+    assert await state_async.get("plugin:cand:data:counter") == json.dumps(7)
+    assert await state_async.get("plugin:cand:secret:token") == json.dumps("original")
 
     detail = await _detail(life_client, "cand")
     assert detail["load_state"] == "loaded"
@@ -2038,13 +2014,13 @@ async def test_reload_confirmed_rollback_restores_old_runtime(
     app: Starlette,
     settings: Settings,
     life_client: httpx.AsyncClient,
-    redis_async: AsyncRedis,
+    state_async: AsyncStateStore,
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
     old_bytes = make_runtime_zip("cand", {"plugin.py": _V1_SOURCE})
     assert (await _import(life_client, old_bytes)).status_code == 201
-    await redis_async.set("plugin:cand:data:counter", json.dumps(7))
-    await redis_async.set("plugin:cand:secret:token", json.dumps("original"))
+    await state_async.set("plugin:cand:data:counter", json.dumps(7))
+    await state_async.set("plugin:cand:secret:token", json.dumps("original"))
 
     manager = app.state.plugin_manager
     storage = app.state.plugin_storage
@@ -2061,8 +2037,8 @@ async def test_reload_confirmed_rollback_restores_old_runtime(
     detail = await _detail(life_client, "cand")
     assert detail["load_state"] == "loaded"
     assert manager.runtime_for("cand") is not None
-    assert await redis_async.get("plugin:cand:data:counter") == json.dumps(7)
-    assert await redis_async.get("plugin:cand:secret:token") == json.dumps("original")
+    assert await state_async.get("plugin:cand:data:counter") == json.dumps(7)
+    assert await state_async.get("plugin:cand:secret:token") == json.dumps("original")
     assert (Path(settings.DATA_DIR) / "packages" / "cand.zip").read_bytes() == old_bytes
     assert _pending_dirs(settings) == []
 
@@ -2071,13 +2047,13 @@ async def test_cancelled_replace_rolled_back_raises_cancelled_and_keeps_old(
     app: Starlette,
     settings: Settings,
     life_client: httpx.AsyncClient,
-    redis_async: AsyncRedis,
+    state_async: AsyncStateStore,
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
     old_bytes = make_runtime_zip("cand", {"plugin.py": _V1_SOURCE})
     assert (await _import(life_client, old_bytes)).status_code == 201
-    await redis_async.set("plugin:cand:data:counter", json.dumps(7))
-    await redis_async.set("plugin:cand:secret:token", json.dumps("original"))
+    await state_async.set("plugin:cand:data:counter", json.dumps(7))
+    await state_async.set("plugin:cand:secret:token", json.dumps("original"))
 
     manager = app.state.plugin_manager
     storage = app.state.plugin_storage
@@ -2109,8 +2085,8 @@ async def test_cancelled_replace_rolled_back_raises_cancelled_and_keeps_old(
 
     # Rollback preserved the old generation even though the caller cancelled.
     assert (Path(settings.DATA_DIR) / "packages" / "cand.zip").read_bytes() == old_bytes
-    assert await redis_async.get("plugin:cand:data:counter") == json.dumps(7)
-    assert await redis_async.get("plugin:cand:secret:token") == json.dumps("original")
+    assert await state_async.get("plugin:cand:data:counter") == json.dumps(7)
+    assert await state_async.get("plugin:cand:secret:token") == json.dumps("original")
     detail = await _detail(life_client, "cand")
     assert detail["load_state"] == "loaded"
     assert detail["manifest"]["version"] == "1.0.0"
@@ -2122,14 +2098,14 @@ async def test_cancelled_replace_unknown_raises_cancelled_and_preserves_pending(
     app: Starlette,
     settings: Settings,
     life_client: httpx.AsyncClient,
-    redis_async: AsyncRedis,
-    redis_sync: SyncRedis,
+    state_async: AsyncStateStore,
+    state_sync: StateStore,
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
     old_bytes = make_runtime_zip("cand", {"plugin.py": _V1_SOURCE})
     assert (await _import(life_client, old_bytes)).status_code == 201
-    await redis_async.set("plugin:cand:data:counter", json.dumps(7))
-    await redis_async.set("plugin:cand:secret:token", json.dumps("original"))
+    await state_async.set("plugin:cand:data:counter", json.dumps(7))
+    await state_async.set("plugin:cand:secret:token", json.dumps("original"))
 
     manager = app.state.plugin_manager
     storage = app.state.plugin_storage
@@ -2141,7 +2117,7 @@ async def test_cancelled_replace_unknown_raises_cancelled_and_preserves_pending(
         loop.call_soon_threadsafe(entered.set)
         if not release.wait(timeout=10):
             raise RuntimeError("commit barrier was not released")
-        redis_sync.set(
+        state_sync.set(
             StorageManager.receipt_key(commit_id), f"{commit_id}:pending", ex=600
         )
         raise RuntimeError("simulated transport failure")
@@ -2171,8 +2147,8 @@ async def test_cancelled_replace_unknown_raises_cancelled_and_preserves_pending(
     assert "original" not in journal_raw
     assert "cand" in manager._pending
     assert (Path(settings.DATA_DIR) / "packages" / "cand.zip").read_bytes() == v2
-    assert await redis_async.get("plugin:cand:data:counter") == json.dumps(7)
-    assert await redis_async.get("plugin:cand:secret:token") == json.dumps("original")
+    assert await state_async.get("plugin:cand:data:counter") == json.dumps(7)
+    assert await state_async.get("plugin:cand:secret:token") == json.dumps("original")
     assert (
         await life_client.post("/api/plugins/cand/reload", headers=AUTH)
     ).status_code == 500
@@ -2239,7 +2215,7 @@ async def test_reload_rollback_restores_old_extraction_before_reloading(
     app: Starlette,
     settings: Settings,
     life_client: httpx.AsyncClient,
-    redis_async: AsyncRedis,
+    state_async: AsyncStateStore,
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
     manager = app.state.plugin_manager
@@ -2248,8 +2224,8 @@ async def test_reload_rollback_restores_old_extraction_before_reloading(
 
     v1 = make_runtime_zip("cand", {"plugin.py": _RELOAD_V1_SOURCE}, version="1.0.0")
     assert (await _import(life_client, v1)).status_code == 201
-    await redis_async.set("plugin:cand:data:important", json.dumps("keep-me"))
-    await redis_async.set("plugin:cand:secret:token", json.dumps("original-token"))
+    await state_async.set("plugin:cand:data:important", json.dumps("keep-me"))
+    await state_async.set("plugin:cand:secret:token", json.dumps("original-token"))
 
     # An operator replaces the stored source with destructive v2 code, then a
     # reload's commit is confirmed rolled back.
@@ -2268,11 +2244,11 @@ async def test_reload_rollback_restores_old_extraction_before_reloading(
 
     # v2 never ran against live storage: data/secrets are untouched and the
     # live generation is still v1.
-    assert await redis_async.get("plugin:cand:data:important") == json.dumps("keep-me")
-    assert await redis_async.get("plugin:cand:secret:token") == json.dumps(
+    assert await state_async.get("plugin:cand:data:important") == json.dumps("keep-me")
+    assert await state_async.get("plugin:cand:secret:token") == json.dumps(
         "original-token"
     )
-    assert await redis_async.get("plugin:cand:data:version_marker") == json.dumps("v1")
+    assert await state_async.get("plugin:cand:data:version_marker") == json.dumps("v1")
 
     runtime = manager.runtime_for("cand")
     assert runtime is not None
@@ -2284,7 +2260,7 @@ async def test_reload_rollback_restores_old_extraction_before_reloading(
     assert "reload-v2-marker" not in plugin_source
 
     # Metadata was restored with the old generation.
-    meta_raw = await redis_async.get("core:plugin:cand:meta")
+    meta_raw = await state_async.get("core:plugin:cand:meta")
     assert meta_raw is not None
     assert json.loads(meta_raw)["version"] == "1.0.0"
     detail = await _detail(life_client, "cand")

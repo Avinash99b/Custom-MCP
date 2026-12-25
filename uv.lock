@@ -541,11 +541,11 @@ name = "custom-mcp"
 version = "0.1.0"
 source = { editable = "." }
 dependencies = [
+    { name = "cryptography" },
     { name = "fastmcp" },
     { name = "jsonschema" },
     { name = "python-multipart" },
     { name = "quickjs-ng" },
-    { name = "redis" },
     { name = "requests" },
     { name = "starlette" },
     { name = "uvicorn" },
@@ -553,7 +553,6 @@ dependencies = [
 
 [package.dev-dependencies]
 dev = [
-    { name = "fakeredis", extra = ["lua"] },
     { name = "httpx" },
     { name = "mypy" },
     { name = "pytest" },
@@ -565,11 +564,11 @@ dev = [
 
 [package.metadata]
 requires-dist = [
+    { name = "cryptography", specifier = ">=42" },
     { name = "fastmcp", specifier = "==2.14.7" },
     { name = "jsonschema", specifier = ">=4.20" },
     { name = "python-multipart", specifier = ">=0.0.9" },
     { name = "quickjs-ng", specifier = "==0.18.0.2" },
-    { name = "redis", specifier = ">=5" },
     { name = "requests", specifier = ">=2.31" },
     { name = "starlette", specifier = ">=0.37" },
     { name = "uvicorn", specifier = ">=0.30" },
@@ -577,7 +576,6 @@ requires-dist = [
 
 [package.metadata.requires-dev]
 dev = [
-    { name = "fakeredis", extras = ["lua"], specifier = ">=2.20" },
     { name = "httpx", specifier = ">=0.27" },
     { name = "mypy", specifier = ">=1.11" },
     { name = "pytest", specifier = ">=8" },

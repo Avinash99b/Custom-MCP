@@ -37,7 +37,7 @@ def _entry(slug: str, *, version: str = "1.0.0", has_secrets: bool = False) -> d
 def _descriptor(
     *slugs: str,
     encrypted: Any = False,
-    format_version: int = FORMAT_VERSION,
+    format_version: int = 1,
 ) -> dict[str, Any]:
     return {
         "format_version": format_version,
@@ -150,7 +150,7 @@ def test_validate_archive_rejects_bad_json() -> None:
 
 def test_validate_archive_rejects_wrong_format_version() -> None:
     data = _archive(
-        descriptor=_descriptor("alpha", format_version=2),
+        descriptor=_descriptor("alpha", format_version=99),
         plugins={"alpha": _files("alpha")},
     )
     with pytest.raises(InvalidBackupError):
@@ -247,7 +247,7 @@ def test_restore_report_shape() -> None:
         ),
     )
     payload = report.to_dict()
-    assert payload["format_version"] == 1
+    assert payload["format_version"] == FORMAT_VERSION
     assert payload["restored"] == ["alpha"]
     assert payload["skipped"] == ["beta"]
     assert payload["failed"] == ["gamma"]

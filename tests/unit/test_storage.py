@@ -2,7 +2,7 @@
 
 from __future__ import annotations
 
-from typing import Any, cast
+from typing import Any
 
 import pytest
 
@@ -23,12 +23,12 @@ from custom_mcp.storage.manager import (
     validate_slug,
     validate_ttl,
 )
-from custom_mcp.storage.redis_client import AsyncRedis, SyncRedis
+from custom_mcp.storage.state import AsyncStateStore, StateStore
 
 
 @pytest.fixture
-def manager(redis_sync: SyncRedis, redis_async: AsyncRedis) -> StorageManager:
-    return StorageManager(redis_sync, redis_async)
+def manager(state_sync: StateStore, state_async: AsyncStateStore) -> StorageManager:
+    return StorageManager(state_sync, state_async)
 
 
 # --- key / prefix / slug / ttl validation -----------------------------------
@@ -146,19 +146,14 @@ def test_decode_rejects_non_finite_and_deep() -> None:
         decode_value("[" * 100_000 + "]" * 100_000)
 
 
-def test_list_keys_filters_unexpected_scan_keys() -> None:
-    class _StubRedis:
-        def scan_iter(self, match: str | None = None) -> object:
-            return iter(
-                ["plugin:demo:data:a", "plugin:other:data:b", "plugin:demo:data:a"]
-            )
-
-    storage = ScopedStorage(cast("SyncRedis", _StubRedis()), "demo")
-    assert storage.list_keys() == ["a"]
+def test_list_keys_filters_unexpected_scan_keys(manager: StorageManager) -> None:
+    manager.scoped("demo").set("a", 1)
+    manager.scoped("other").set("b", 2)
+    assert manager.scoped("demo").list_keys() == ["a"]
 
 
-def test_bad_stored_json_raises(manager: StorageManager, redis_sync: SyncRedis) -> None:
-    redis_sync.set("plugin:demo:data:corrupt", "not-json")
+def test_bad_stored_json_raises(manager: StorageManager, state_sync: StateStore) -> None:
+    state_sync.plugin_set("demo", "default", "data", "corrupt", "not-json")
     with pytest.raises(StorageDecodeError):
         manager.scoped("demo").get("corrupt")
 
@@ -206,10 +201,10 @@ def test_delete_reports_existence(manager: StorageManager) -> None:
     assert storage.delete("k") is False
 
 
-def test_ttl_applied(manager: StorageManager, redis_sync: SyncRedis) -> None:
+def test_ttl_applied(manager: StorageManager, state_sync: StateStore) -> None:
     storage = manager.scoped("demo")
     storage.set("k", "v", ttl=60)
-    ttl = redis_sync.ttl("plugin:demo:data:k")
+    ttl = state_sync.ttl("plugin:demo:data:k")
     assert 0 < ttl <= 60
 
 
@@ -249,9 +244,9 @@ def test_invalid_slug_rejected(manager: StorageManager) -> None:
         manager.scoped("Bad Slug")
 
 
-def test_unknown_namespace_rejected(redis_sync: SyncRedis) -> None:
+def test_unknown_namespace_rejected(state_sync: StateStore) -> None:
     with pytest.raises(ValueError):
-        ScopedStorage(redis_sync, "demo", namespace="other")
+        ScopedStorage(state_sync, "demo", namespace="other")
 
 
 # --- context / snapshot -----------------------------------------------------

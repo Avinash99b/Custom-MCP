@@ -225,7 +225,14 @@
         </section>
 
         <section class="detail-section">
-          <h3>Credential key names</h3>
+          <div class="action-row">
+            <h3>Accounts</h3>
+            <button id="detail-add-account" type="button" class="secondary">Add account</button>
+          </div>
+          <div id="detail-accounts" class="accounts"></div>
+        </section>
+        <section class="detail-section">
+          <h3>Credential key names (default account)</h3>
           <ul id="detail-secrets" class="plain-list"></ul>
         </section>
 
@@ -294,6 +301,36 @@
 
         <div class="action-row dialog-actions">
           <button id="connect-submit" type="submit">Connect</button>
+        </div>
+      </form>
+    </dialog>
+
+
+    <dialog
+      id="account-dialog"
+      class="dialog connect-dialog"
+      aria-labelledby="account-dialog-title"
+    >
+      <div class="dialog-head">
+        <h2 id="account-dialog-title">Account</h2>
+        <button id="account-cancel" type="button" class="secondary">Cancel</button>
+      </div>
+      <form id="account-form" class="dialog-body">
+        <p class="error" id="account-form-error" role="alert" hidden></p>
+        <div class="field">
+          <label for="account-id">Account id</label>
+          <input id="account-id" type="text" maxlength="40" autocomplete="off" />
+        </div>
+        <div class="field">
+          <label for="account-label">Label</label>
+          <input id="account-label" type="text" maxlength="100" autocomplete="off" />
+        </div>
+        <div class="field">
+          <label for="account-note">Note</label>
+          <input id="account-note" type="text" maxlength="500" autocomplete="off" />
+        </div>
+        <div class="action-row dialog-actions">
+          <button id="account-save" type="submit">Save account</button>
         </div>
       </form>
     </dialog>
