@@ -2,43 +2,50 @@
 <html lang="en">
   <head>
     <meta charset="utf-8" />
-    <meta name="viewport" content="width=device-width, initial-scale=1" />
+    <meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover" />
+    <meta name="color-scheme" content="dark" />
+    <meta name="theme-color" content="#0b1017" />
     <title>Custom MCP</title>
     <link rel="stylesheet" href="/static/styles.css" />
   </head>
   <body class="dashboard">
+    <a class="skip-link" href="#main-content">Skip to main content</a>
+
     <header class="app-header" id="app-header">
       <div class="brand">
-        <h1>Custom MCP</h1>
-        <p class="muted" id="session-status">Checking session&hellip;</p>
+        <span class="brand-mark" aria-hidden="true">M</span>
+        <div class="brand-text">
+          <h1>Custom MCP</h1>
+          <p class="muted" id="session-status" role="status">Checking session&hellip;</p>
+        </div>
       </div>
-      <div class="header-actions">
+      <nav class="header-actions" aria-label="Dashboard actions">
         <button id="refresh-plugins" type="button" class="secondary">Refresh</button>
-        <button id="logout" type="button">Log out</button>
-      </div>
+        <button id="logout" type="button" class="secondary">Log out</button>
+      </nav>
     </header>
 
-    <main class="app-main">
+    <main class="app-main" id="main-content">
       <div id="error-banner" class="error-banner" role="alert" hidden></div>
 
       <section class="counts" aria-label="Plugin status summary">
-        <div class="count">
+        <div class="count count-total">
           <span class="count-value" id="count-total">0</span>
           <span class="count-label">Total</span>
         </div>
-        <div class="count">
+        <div class="count count-connected">
           <span class="count-value" id="count-connected">0</span>
           <span class="count-label">Connected</span>
         </div>
-        <div class="count">
+        <div class="count count-idle">
           <span class="count-value" id="count-not-connected">0</span>
           <span class="count-label">Not connected</span>
         </div>
-        <div class="count">
+        <div class="count count-problem">
           <span class="count-value" id="count-problem">0</span>
           <span class="count-label">Errors / expired</span>
         </div>
-        <div class="count">
+        <div class="count count-attention">
           <span class="count-value" id="count-attention">0</span>
           <span class="count-label">Attention</span>
         </div>
@@ -47,13 +54,23 @@
       <p id="attention" class="attention" role="status" hidden></p>
 
       <section class="import-bar" aria-label="Import plugin">
-        <label for="import-file">Plugin package (.zip)</label>
-        <input id="import-file" type="file" accept=".zip,application/zip" />
+        <div class="field">
+          <label for="import-file">Plugin package (.zip)</label>
+          <input id="import-file" type="file" accept=".zip,application/zip" />
+          <p class="field-hint">Upload a plugin package to install it on this server.</p>
+        </div>
         <button id="import-button" type="button">Import</button>
       </section>
 
-      <section aria-label="Plugins">
-        <h2 class="section-title">Plugins</h2>
+      <section class="plugins-section" aria-labelledby="plugins-title">
+        <div class="section-header">
+          <div>
+            <h2 class="section-title" id="plugins-title">Plugins</h2>
+            <p class="section-hint muted">
+              Open a plugin to inspect its manifest, tools, logs, and connection.
+            </p>
+          </div>
+        </div>
         <div id="plugin-grid" class="plugin-grid"></div>
         <p id="empty-state" class="empty-state" hidden>
           No plugins installed yet. Import a plugin package to get started.
@@ -63,9 +80,9 @@
       <section
         class="settings"
         id="settings-section"
-        aria-label="Backup and restore"
+        aria-labelledby="settings-title"
       >
-        <h2 class="section-title">Settings</h2>
+        <h2 class="section-title" id="settings-title">Settings</h2>
 
         <div class="warning-banner" id="backup-warning" role="alert">
           <strong>Treat every backup like a password.</strong>
@@ -73,46 +90,59 @@
           core secrets in plaintext. Store it somewhere safe and never share it.
         </div>
 
-        <div class="settings-panel">
-          <h3>Backup</h3>
-          <p class="muted">
-            Download every installed plugin, or tick the plugins to include. With
-            none ticked, the whole install is backed up.
-          </p>
-          <div
-            id="backup-plugins"
-            class="checkbox-list"
-            aria-label="Plugins to include in the backup"
-          ></div>
-          <div class="action-row">
-            <button id="backup-download" type="button">Download backup</button>
-            <button id="backup-select-all" type="button" class="secondary">
-              Select all
-            </button>
-            <button id="backup-select-none" type="button" class="secondary">
-              Clear selection
-            </button>
+        <div class="settings-grid">
+          <div class="settings-panel">
+            <h3>Backup</h3>
+            <p class="muted">
+              Download every installed plugin, or tick the plugins to include. With
+              none ticked, the whole install is backed up.
+            </p>
+            <div
+              id="backup-plugins"
+              class="checkbox-list"
+              aria-label="Plugins to include in the backup"
+            ></div>
+            <div class="action-row">
+              <button id="backup-download" type="button">Download backup</button>
+              <button id="backup-select-all" type="button" class="secondary">
+                Select all
+              </button>
+              <button id="backup-select-none" type="button" class="secondary">
+                Clear selection
+              </button>
+            </div>
           </div>
-        </div>
 
-        <div class="settings-panel">
-          <h3>Restore</h3>
-          <label for="restore-file">Backup ZIP (.zip)</label>
-          <input id="restore-file" type="file" accept=".zip,application/zip" />
+          <div class="settings-panel">
+            <h3>Restore</h3>
+            <div class="field">
+              <label for="restore-file">Backup ZIP (.zip)</label>
+              <input id="restore-file" type="file" accept=".zip,application/zip" />
+            </div>
 
-          <label for="restore-mode">Mode</label>
-          <select id="restore-mode">
-            <option value="skip">Skip plugins that already exist</option>
-            <option value="replace">Replace plugins that already exist</option>
-          </select>
+            <div class="field">
+              <label for="restore-mode">Mode</label>
+              <select id="restore-mode">
+                <option value="skip">Skip plugins that already exist</option>
+                <option value="replace">Replace plugins that already exist</option>
+              </select>
+            </div>
 
-          <label for="restore-slugs">
-            Only these slugs (optional, comma-separated)
-          </label>
-          <input id="restore-slugs" type="text" autocomplete="off" />
+            <div class="field">
+              <label for="restore-slugs">
+                Only these slugs (optional, comma-separated)
+              </label>
+              <input
+                id="restore-slugs"
+                type="text"
+                autocomplete="off"
+                placeholder="e.g. github-demo, linear-demo"
+              />
+            </div>
 
-          <div class="action-row">
-            <button id="restore-button" type="button">Restore</button>
+            <div class="action-row">
+              <button id="restore-button" type="button">Restore</button>
+            </div>
           </div>
         </div>
 
@@ -126,9 +156,13 @@
 
     <div id="toast" class="toast" role="status" aria-live="polite" hidden></div>
 
-    <dialog id="detail-dialog" class="dialog detail-dialog">
+    <dialog
+      id="detail-dialog"
+      class="dialog detail-dialog"
+      aria-labelledby="detail-title"
+    >
       <div class="dialog-head">
-        <div>
+        <div class="dialog-title-group">
           <h2 id="detail-title">Plugin</h2>
           <p class="muted" id="detail-slug"></p>
         </div>
@@ -179,7 +213,7 @@
             <input id="detail-multiplex" type="checkbox" />
             <span>Include this plugin's tools in the multiplexed /mcp endpoint</span>
           </label>
-          <p class="muted">
+          <p class="muted detail-note">
             Direct access through this plugin's own endpoint is unaffected.
           </p>
           <p class="error" id="detail-multiplex-error" role="alert" hidden></p>
@@ -221,14 +255,20 @@
       </div>
     </dialog>
 
-    <dialog id="connect-dialog" class="dialog connect-dialog">
+    <dialog
+      id="connect-dialog"
+      class="dialog connect-dialog"
+      aria-labelledby="connect-title"
+    >
       <div class="dialog-head">
-        <h2>Connect plugin</h2>
+        <h2 id="connect-title">Connect plugin</h2>
         <button id="connect-cancel" type="button" class="secondary">Cancel</button>
       </div>
       <form id="connect-form" class="dialog-body">
-        <label for="connect-mode">Authentication mode</label>
-        <select id="connect-mode"></select>
+        <div class="field">
+          <label for="connect-mode">Authentication mode</label>
+          <select id="connect-mode"></select>
+        </div>
 
         <div id="connect-key-field" class="connect-field" hidden>
           <label for="connect-key">API key</label>
@@ -236,11 +276,15 @@
         </div>
 
         <div id="connect-oauth-fields" class="connect-field" hidden>
-          <label for="connect-client-id">OAuth client id (optional)</label>
-          <input id="connect-client-id" type="text" autocomplete="off" />
-          <label for="connect-client-secret">OAuth client secret (optional)</label>
-          <input id="connect-client-secret" type="password" autocomplete="off" />
-          <p id="connect-info" class="muted">
+          <div class="field">
+            <label for="connect-client-id">OAuth client id (optional)</label>
+            <input id="connect-client-id" type="text" autocomplete="off" />
+          </div>
+          <div class="field">
+            <label for="connect-client-secret">OAuth client secret (optional)</label>
+            <input id="connect-client-secret" type="password" autocomplete="off" />
+          </div>
+          <p id="connect-info" class="muted connect-info">
             Leave the client id blank to reuse the one already stored. Connecting
             opens the provider sign-in page, which returns to this dashboard.
           </p>
@@ -248,7 +292,7 @@
 
         <p class="error" id="connect-error" role="alert" hidden></p>
 
-        <div class="action-row">
+        <div class="action-row dialog-actions">
           <button id="connect-submit" type="submit">Connect</button>
         </div>
       </form>

@@ -5,14 +5,25 @@
   const form = document.getElementById("login-form");
   const errorEl = document.getElementById("error");
   const secretEl = document.getElementById("secret");
+  const submitButton = document.getElementById("login-submit");
 
   if (!form) {
     return;
   }
 
+  function setBusy(busy) {
+    if (!submitButton) {
+      return;
+    }
+    submitButton.disabled = busy;
+    submitButton.setAttribute("aria-busy", busy ? "true" : "false");
+    submitButton.textContent = busy ? "Signing in…" : "Sign in";
+  }
+
   form.addEventListener("submit", async function (event) {
     event.preventDefault();
     errorEl.textContent = "";
+    setBusy(true);
 
     let response;
     try {
@@ -22,7 +33,10 @@
         body: JSON.stringify({ secret: secretEl.value }),
       });
     } catch (err) {
-      errorEl.textContent = "Network error.";
+      secretEl.value = "";
+      errorEl.textContent = "Network error. Check your connection and try again.";
+      setBusy(false);
+      secretEl.focus();
       return;
     } finally {
       secretEl.value = "";
@@ -43,5 +57,7 @@
       // keep default message
     }
     errorEl.textContent = message;
+    setBusy(false);
+    secretEl.focus();
   });
 })();

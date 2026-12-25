@@ -118,6 +118,38 @@
     }
   }
 
+  // Temporarily mark a button busy while a user-initiated request runs.
+  function setButtonBusy(id, busy, busyLabel) {
+    var node = byId(id);
+    if (!node) {
+      return null;
+    }
+    if (busy) {
+      var previous = node.textContent;
+      node.disabled = true;
+      node.setAttribute("aria-busy", "true");
+      if (busyLabel) {
+        node.textContent = busyLabel;
+      }
+      return previous;
+    }
+    node.disabled = false;
+    node.setAttribute("aria-busy", "false");
+    return null;
+  }
+
+  function clearButtonBusy(id, previous) {
+    var node = byId(id);
+    if (!node) {
+      return;
+    }
+    node.disabled = false;
+    node.setAttribute("aria-busy", "false");
+    if (typeof previous === "string") {
+      node.textContent = previous;
+    }
+  }
+
   // --- notifications ------------------------------------------------------
 
   function showToast(message, isError) {
@@ -1080,6 +1112,7 @@
       showError("Choose a plugin package (.zip) first.");
       return;
     }
+    var previousLabel = setButtonBusy("import-button", true, "Importing…");
     try {
       var result;
       try {
@@ -1104,6 +1137,8 @@
       await loadSummaries();
     } catch (err) {
       reportActionError(err);
+    } finally {
+      clearButtonBusy("import-button", previousLabel);
     }
   }
 
@@ -1276,6 +1311,7 @@
     var form = new FormData();
     form.append("file", file, file.name);
     var token = nextToken("restore");
+    var previousLabel = setButtonBusy("restore-button", true, "Restoring…");
     try {
       var data = await apiFetch("/api/restore?" + query, {
         method: "POST",
@@ -1296,6 +1332,8 @@
         return;
       }
       reportActionError(err);
+    } finally {
+      clearButtonBusy("restore-button", previousLabel);
     }
   }
 
@@ -1383,9 +1421,30 @@
 
   // --- wiring -------------------------------------------------------------
 
+  async function handleRefreshClick() {
+    var previousLabel = setButtonBusy("refresh-plugins", true, "Refreshing…");
+    try {
+      await loadSummaries();
+    } finally {
+      clearButtonBusy("refresh-plugins", previousLabel);
+    }
+  }
+
+  function closeOnBackdrop(dialogId) {
+    var dialog = byId(dialogId);
+    if (!dialog) {
+      return;
+    }
+    dialog.addEventListener("click", function (event) {
+      if (event && event.target === dialog) {
+        closeDialog(dialogId);
+      }
+    });
+  }
+
   function bindEvents() {
     byId("logout").addEventListener("click", doLogout);
-    byId("refresh-plugins").addEventListener("click", loadSummaries);
+    byId("refresh-plugins").addEventListener("click", handleRefreshClick);
     byId("import-button").addEventListener("click", doImport);
 
     byId("backup-download").addEventListener("click", doBackup);
@@ -1419,6 +1478,9 @@
     });
     byId("connect-mode").addEventListener("change", updateConnectFields);
     byId("connect-form").addEventListener("submit", submitConnect);
+
+    closeOnBackdrop("connect-dialog");
+    closeOnBackdrop("detail-dialog");
 
     byId("connect-dialog").addEventListener("close", function () {
       connectSlug = null;

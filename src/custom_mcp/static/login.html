@@ -2,19 +2,38 @@
 <html lang="en">
   <head>
     <meta charset="utf-8" />
-    <meta name="viewport" content="width=device-width, initial-scale=1" />
+    <meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover" />
+    <meta name="color-scheme" content="dark" />
+    <meta name="theme-color" content="#0b1017" />
     <title>Sign in &middot; Custom MCP</title>
     <link rel="stylesheet" href="/static/styles.css" />
   </head>
-  <body>
-    <main class="card">
-      <h1>Sign in</h1>
-      <form id="login-form" autocomplete="off">
-        <label for="secret">Owner secret</label>
-        <input id="secret" name="secret" type="password" autocomplete="current-password" required />
-        <button type="submit">Sign in</button>
-        <p id="error" class="error" role="alert"></p>
-      </form>
+  <body class="login-page">
+    <main class="login-shell">
+      <section class="card login-card" aria-labelledby="login-title">
+        <div class="login-brand">
+          <span class="brand-mark" aria-hidden="true">M</span>
+          <span class="login-eyebrow">Custom MCP</span>
+        </div>
+        <h1 id="login-title">Sign in</h1>
+        <p class="muted login-subtitle">
+          Enter the owner secret to manage plugins on this server.
+        </p>
+        <form id="login-form" autocomplete="off">
+          <div class="field">
+            <label for="secret">Owner secret</label>
+            <input
+              id="secret"
+              name="secret"
+              type="password"
+              autocomplete="current-password"
+              required
+            />
+          </div>
+          <button id="login-submit" type="submit">Sign in</button>
+          <p id="error" class="error" role="alert" aria-live="assertive"></p>
+        </form>
+      </section>
     </main>
     <script src="/static/login.js"></script>
   </body>
