@@ -291,6 +291,11 @@ examples live in `plugin_examples/`:
   Gmail connector: `list_labels`/`list_messages`/`get_message` plus
   `create_draft` and a **DESTRUCTIVE** `send_message` (scopes `gmail.readonly` +
   `gmail.compose`);
+- [`google-docs`](plugin_examples/google-docs/README.md) — auth mode `oauth`, a
+  Google Docs API v1 connector: `list_documents`, `get_document` (with extracted
+  text), `create_document`, `append_text`, `insert_text`, `replace_text`, plus
+  **DESTRUCTIVE** `delete_range` and `batch_update` (scopes `documents` +
+  `drive.readonly`);
 - [`newrelic`](plugin_examples/newrelic/README.md) — `api_key`, NRQL/NerdGraph
   plus REST v2 across alerts, APM, dashboards, synthetics and more;
 - `api_key` connectors (one token each): [`github`](plugin_examples/github/README.md)

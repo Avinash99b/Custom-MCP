@@ -1,0 +1,11 @@
+{
+  "name": "google-docs",
+  "display_name": "Google Docs",
+  "description": "Google Docs connector: Google OAuth 2.0 + PKCE sign-in, list/search documents, read and extract document text, create documents, append/insert/replace/delete content, and run raw Docs API batchUpdate requests.",
+  "version": "1.0.0",
+  "entry": "plugin:GoogleDocsPlugin",
+  "auth_modes": ["oauth"],
+  "min_core_version": "0.1.0",
+  "author": "Custom MCP",
+  "homepage": "https://developers.google.com/docs/api"
+}
