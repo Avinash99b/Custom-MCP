@@ -746,6 +746,5 @@ async def test_search_tolerates_natural_language_filler_tokens() -> None:
     payload = result.structuredContent
     assert payload is not None
     names = [hit["name"] for hit in payload["tools"]]
-    assert names[0] == "gmail.list_messages"
-    assert "github.search_issues" not in names
-    assert payload["total"] >= 1
+    assert names == ["gmail.list_messages"]
+    assert payload["total"] == 1

@@ -284,11 +284,11 @@ def _search_payload(
             score = 0.0
         matches.append((score, entry))
     if tokens and matches:
-        # Keep the best matches while allowing weaker related tools that still
-        # matched several query terms; this avoids flooding results with tools
-        # that matched only a generic filler word.
+        # Keep tools close to the top match; this preserves multiple relevant
+        # tools while excluding tools that only matched a generic filler word
+        # such as "search" or "list".
         best_score = max(score for score, _entry in matches)
-        floor = best_score * 0.35
+        floor = best_score * 0.65
         matches = [
             (score, entry) for score, entry in matches if score >= floor
         ]
