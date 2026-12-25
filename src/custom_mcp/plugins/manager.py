@@ -1909,22 +1909,55 @@ class PluginManager:
     async def _resolve_oauth_credentials(
         self, slug: str, credentials: Mapping[str, Any], *, account_id: str | None = None
     ) -> tuple[str, str | None]:
-        """Resolve OAuth client credentials, reusing the stored client id.
+        """Resolve OAuth client credentials, including reuse from another account.
 
-        ``client_id`` is optional: when omitted/empty the stored
-        ``core.oauth_client_id`` is reused, otherwise the request is rejected
-        with ``invalid_request``. ``client_secret`` is optional. Raises
+        ``reuse_from`` (or ``reuse_account``) names another account of the same
+        plugin whose stored OAuth app credentials should be copied into the
+        target account. Otherwise ``client_id`` is optional: when omitted/empty
+        the target account's stored ``core.oauth_client_id`` is reused. Raises
         :class:`PluginConnectError` before any state change on a bad request.
         """
+        assert self._storage is not None  # guarded by loading_enabled
+        reuse_from = credentials.get("reuse_from")
+        if reuse_from is None:
+            reuse_from = credentials.get("reuse_account")
+        reused_id: str | None = None
+        reused_secret: str | None = None
+        if reuse_from is not None:
+            if not isinstance(reuse_from, str) or not reuse_from:
+                raise PluginConnectError(
+                    "invalid_request", "The selected OAuth credentials account is invalid."
+                )
+            if await self._state.get_account(slug, reuse_from) is None:
+                raise PluginConnectError(
+                    "invalid_request", "The selected OAuth credentials account does not exist."
+                )
+            stored_source_id = await self._storage.get_core_secret(
+                slug, "core.oauth_client_id", account_id=reuse_from
+            )
+            if not isinstance(stored_source_id, str) or not stored_source_id:
+                raise PluginConnectError(
+                    "invalid_request",
+                    "The selected account has no stored OAuth client credentials.",
+                )
+            reused_id = stored_source_id
+            stored_source_secret = await self._storage.get_core_secret(
+                slug, "core.oauth_client_secret", account_id=reuse_from
+            )
+            if isinstance(stored_source_secret, str) and stored_source_secret:
+                reused_secret = stored_source_secret
+
         raw_id = credentials.get("client_id")
         if raw_id is None or (isinstance(raw_id, str) and not raw_id):
-            assert self._storage is not None  # guarded by loading_enabled
-            stored = await self._storage.get_core_secret(
-                slug, "core.oauth_client_id", account_id=account_id
-            )
-            if not isinstance(stored, str) or not stored:
-                raise PluginConnectError("invalid_request", "A client id is required.")
-            client_id = stored
+            if reused_id is not None:
+                client_id = reused_id
+            else:
+                stored = await self._storage.get_core_secret(
+                    slug, "core.oauth_client_id", account_id=account_id
+                )
+                if not isinstance(stored, str) or not stored:
+                    raise PluginConnectError("invalid_request", "A client id is required.")
+                client_id = stored
         elif isinstance(raw_id, str):
             client_id = raw_id
         else:
@@ -1932,7 +1965,7 @@ class PluginManager:
 
         raw_secret = credentials.get("client_secret")
         if raw_secret is None:
-            client_secret: str | None = None
+            client_secret: str | None = reused_secret
         elif isinstance(raw_secret, str):
             client_secret = raw_secret
         else:

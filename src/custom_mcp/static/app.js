@@ -1155,10 +1155,63 @@
 
   // --- connect dialog -----------------------------------------------------
 
+  function updateOAuthSourceFields() {
+    var source = byId("connect-oauth-source");
+    var reuse = !!(source && source.value);
+    var clientId = byId("connect-client-id");
+    var clientSecret = byId("connect-client-secret");
+    if (clientId) {
+      clientId.disabled = reuse;
+      if (reuse) {
+        clientId.value = "";
+      }
+    }
+    if (clientSecret) {
+      clientSecret.disabled = reuse;
+      if (reuse) {
+        clientSecret.value = "";
+      }
+    }
+  }
+
   function updateConnectFields() {
     var mode = byId("connect-mode").value;
     byId("connect-key-field").hidden = mode !== "api_key";
     byId("connect-oauth-fields").hidden = mode !== "oauth";
+    updateOAuthSourceFields();
+  }
+
+  function populateOAuthSourceOptions() {
+    var select = byId("connect-oauth-source");
+    if (!select) {
+      return;
+    }
+    clear(select);
+    append(
+      select,
+      el("option", {
+        value: "",
+        text: "Enter or reuse this account's stored credentials",
+      })
+    );
+    var accountsList = Array.isArray(lastDetail && lastDetail.accounts)
+      ? lastDetail.accounts
+      : [];
+    for (var i = 0; i < accountsList.length; i += 1) {
+      var account = accountsList[i] || {};
+      var id = String(account.id || account.account_id || "");
+      var names = Array.isArray(account.secret_names) ? account.secret_names : [];
+      if (!id || names.indexOf("core.oauth_client_id") === -1) {
+        continue;
+      }
+      var label = account.label ? String(account.label) : id;
+      var text = id === connectAccountId
+        ? "Use stored credentials (" + label + " / " + id + ")"
+        : "Use credentials from " + label + " (" + id + ")";
+      append(select, el("option", { value: id, text: text }));
+    }
+    select.value = "";
+    updateOAuthSourceFields();
   }
 
   function showConnectError(message) {
@@ -1192,6 +1245,7 @@
           : modes[0];
       select.value = preferred;
     }
+    populateOAuthSourceOptions();
     var connectInfo = byId("connect-info");
     if (connectInfo) {
       var selectedAccount = null;
@@ -1255,14 +1309,19 @@
       }
       credentials.api_key = key;
     } else if (mode === "oauth") {
-      // The client id is optional: an empty value reuses the stored one.
-      var clientId = byId("connect-client-id").value;
-      var clientSecret = byId("connect-client-secret").value;
-      if (clientId.trim()) {
-        credentials.client_id = clientId;
-      }
-      if (clientSecret) {
-        credentials.client_secret = clientSecret;
+      var reuseFrom = byId("connect-oauth-source").value;
+      if (reuseFrom) {
+        credentials.reuse_from = reuseFrom;
+      } else {
+        // The client id is optional: an empty value reuses the stored one.
+        var clientId = byId("connect-client-id").value;
+        var clientSecret = byId("connect-client-secret").value;
+        if (clientId.trim()) {
+          credentials.client_id = clientId;
+        }
+        if (clientSecret) {
+          credentials.client_secret = clientSecret;
+        }
       }
     }
     try {
@@ -1701,6 +1760,7 @@
     byId("account-form").addEventListener("submit", submitAccountForm);
     closeOnBackdrop("account-dialog");
     byId("connect-mode").addEventListener("change", updateConnectFields);
+    byId("connect-oauth-source").addEventListener("change", updateOAuthSourceFields);
     byId("connect-form").addEventListener("submit", submitConnect);
 
     closeOnBackdrop("connect-dialog");

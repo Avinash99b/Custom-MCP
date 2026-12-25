@@ -206,3 +206,14 @@ def test_connect_dialog_reports_stored_oauth_credentials() -> None:
     assert "connectInfo.textContent" in body
     assert "OAuth client credentials are already stored" in body
     assert "client id" in body and "secret" in body
+
+
+def test_oauth_dialog_supports_reusing_another_accounts_credentials() -> None:
+    source = _read(APP_JS)
+    index = _read(INDEX_HTML)
+    styles = _read(STATIC_DIR / "styles.css")
+    assert 'id="connect-oauth-source"' in index
+    assert "populateOAuthSourceOptions" in source
+    assert "reuse_from" in source
+    assert "core.oauth_client_id" in source
+    assert "[hidden]" in styles and "display: none !important" in styles

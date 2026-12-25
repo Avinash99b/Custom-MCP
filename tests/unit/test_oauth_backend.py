@@ -673,3 +673,55 @@ async def test_oauth_callback_connects_only_the_account_in_the_state(
         assert "core.oauth_client_id" in work["secret_names"]
         assert default["status"] == "not_connected"
         assert default["secret_names"] == []
+
+
+async def test_oauth_connect_reuses_credentials_from_another_account(
+    state_async: AsyncStateStore, state_sync: StateStore, tmp_path: Path
+) -> None:
+    async with _full_manager(state_async, state_sync, tmp_path) as manager:
+        await state_async.ensure_default_account(SLUG)
+        await state_async.create_account(SLUG, "work", label="Work")
+        await manager.connect(
+            SLUG,
+            mode="oauth",
+            credentials={"client_id": CLIENT_ID, "client_secret": CLIENT_SECRET},
+        )
+        reused = await manager.connect(
+            SLUG,
+            mode="oauth",
+            credentials={"reuse_from": "default"},
+            account_id="work",
+        )
+        assert reused["status"] == "oauth_required"
+        work = next(a for a in reused["accounts"] if a["id"] == "work")
+        assert work["auth_mode"] == "oauth"
+        assert await state_async.get(
+            f"plugin:{SLUG}:secret:core.oauth_client_id"
+        ) == json.dumps(CLIENT_ID)
+        state = _state_from_url(reused["redirect_url"])
+        raw = await state_async.get(_state_key(state))
+        assert raw is not None and json.loads(raw)["account_id"] == "work"
+        assert state_sync.plugin_get(
+            SLUG, "work", "secret", "core.oauth_client_id"
+        ) == json.dumps(CLIENT_ID)
+        assert state_sync.plugin_get(
+            SLUG, "work", "secret", "core.oauth_client_secret"
+        ) == json.dumps(CLIENT_SECRET)
+
+        await state_async.create_account(SLUG, "empty", label="Empty")
+        with pytest.raises(PluginConnectError) as missing:
+            await manager.connect(
+                SLUG,
+                mode="oauth",
+                credentials={"reuse_from": "empty"},
+                account_id="empty",
+            )
+        assert missing.value.code == "invalid_request"
+        assert "no stored OAuth client credentials" in missing.value.message
+        with pytest.raises(PluginConnectError):
+            await manager.connect(
+                SLUG,
+                mode="oauth",
+                credentials={"reuse_from": "missing"},
+                account_id="empty",
+            )

@@ -1121,6 +1121,10 @@ body.dashboard {
   margin-top: 0.25rem;
 }
 
+[hidden] {
+  display: none !important;
+}
+
 .connect-field {
   display: flex;
   flex-direction: column;
