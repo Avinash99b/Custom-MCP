@@ -87,6 +87,7 @@ REQUIRED_IDS = (
     "connect-dialog",
     "connect-form",
     "connect-mode",
+    "connect-account",
     "connect-key-field",
     "connect-key",
     "connect-info",
@@ -217,3 +218,12 @@ def test_oauth_dialog_supports_reusing_another_accounts_credentials() -> None:
     assert "reuse_from" in source
     assert "core.oauth_client_id" in source
     assert "[hidden]" in styles and "display: none !important" in styles
+
+
+def test_connect_dialog_can_target_a_specific_account() -> None:
+    source = _read(APP_JS)
+    index = _read(INDEX_HTML)
+    assert 'id="connect-account"' in index
+    assert "populateConnectAccountOptions" in source
+    assert 'selectedAccountSelect.value' in source
+    assert '/accounts/" +' in source or '"/accounts/"' in source

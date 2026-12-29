@@ -1214,6 +1214,70 @@
     updateOAuthSourceFields();
   }
 
+  function populateConnectAccountOptions() {
+    var select = byId("connect-account");
+    if (!select) {
+      return;
+    }
+    clear(select);
+    var accountsList = Array.isArray(lastDetail && lastDetail.accounts)
+      ? lastDetail.accounts
+      : [];
+    var seen = {};
+    for (var i = 0; i < accountsList.length; i += 1) {
+      var account = accountsList[i] || {};
+      var id = String(account.id || account.account_id || "");
+      if (!id || seen[id]) {
+        continue;
+      }
+      seen[id] = true;
+      var label = account.label ? String(account.label) : id;
+      append(
+        select,
+        el("option", { value: id, text: label + " (" + id + ")" })
+      );
+    }
+    if (!seen[connectAccountId]) {
+      // Fall back to a synthetic default entry if the detail payload is old or
+      // the requested account disappeared while the dialog was opening.
+      append(
+        select,
+        el("option", {
+          value: connectAccountId || "default",
+          text: (connectAccountId || "default") + " (" + (connectAccountId || "default") + ")",
+        })
+      );
+    }
+    select.value = connectAccountId || "default";
+  }
+
+  function updateConnectInfo() {
+    var connectInfo = byId("connect-info");
+    if (!connectInfo) {
+      return;
+    }
+    var selectedAccount = null;
+    var accountsList = Array.isArray(lastDetail && lastDetail.accounts)
+      ? lastDetail.accounts
+      : [];
+    for (var a = 0; a < accountsList.length; a += 1) {
+      if (String(accountsList[a].id || accountsList[a].account_id) === connectAccountId) {
+        selectedAccount = accountsList[a];
+        break;
+      }
+    }
+    var secretNames = selectedAccount && Array.isArray(selectedAccount.secret_names)
+      ? selectedAccount.secret_names
+      : (Array.isArray(lastDetail && lastDetail.secret_names) ? lastDetail.secret_names : []);
+    if (secretNames.indexOf("core.oauth_client_id") !== -1) {
+      connectInfo.textContent =
+        "OAuth client credentials are already stored. Leave both fields blank to reuse them; connecting opens the provider sign-in page.";
+    } else {
+      connectInfo.textContent =
+        "Leave the client id blank to reuse the one already stored. Connecting opens the provider sign-in page, which returns to this dashboard. If no client id is stored yet, enter the client id and secret first.";
+    }
+  }
+
   function showConnectError(message) {
     var node = byId("connect-error");
     node.textContent = message;
@@ -1245,6 +1309,7 @@
           : modes[0];
       select.value = preferred;
     }
+    populateConnectAccountOptions();
     populateOAuthSourceOptions();
     var connectInfo = byId("connect-info");
     if (connectInfo) {
@@ -1299,6 +1364,10 @@
     if (!mode) {
       showConnectError("No authentication method is available.");
       return;
+    }
+    var selectedAccountSelect = byId("connect-account");
+    if (selectedAccountSelect && selectedAccountSelect.value) {
+      connectAccountId = selectedAccountSelect.value;
     }
     var credentials = {};
     if (mode === "api_key") {
@@ -1760,6 +1829,11 @@
     byId("account-form").addEventListener("submit", submitAccountForm);
     closeOnBackdrop("account-dialog");
     byId("connect-mode").addEventListener("change", updateConnectFields);
+    byId("connect-account").addEventListener("change", function () {
+      connectAccountId = byId("connect-account").value || "default";
+      populateOAuthSourceOptions();
+      updateConnectInfo();
+    });
     byId("connect-oauth-source").addEventListener("change", updateOAuthSourceFields);
     byId("connect-form").addEventListener("submit", submitConnect);
 
