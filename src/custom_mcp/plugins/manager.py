@@ -1214,8 +1214,21 @@ class PluginManager:
         description fails closed instead.
         """
         assert self._host is not None
+        accounts = await self._account_rows(runtime.slug)
+        account_ids = [str(a.get("id") or "default") for a in accounts] or [
+            DEFAULT_ACCOUNT
+        ]
+        merged: dict[str, Tool] = {}
         try:
-            listed = await self._host.call(runtime, "list_tools")
+            for account_id in account_ids:
+                with account_context(account_id):
+                    listed = await self._host.call(runtime, "list_tools")
+                for tool in listed:
+                    # A plugin may expose tools conditionally based on the active
+                    # account's credentials (e.g. only after a key is stored).
+                    # Union listings across accounts so one account's key never
+                    # hides another account's tools.
+                    merged.setdefault(tool.name, tool)
         except asyncio.CancelledError:
             raise
         except PluginCallError as exc:
@@ -1226,7 +1239,7 @@ class PluginManager:
         await self._redact_listed_tools(
             runtime,
             record,
-            listed,
+            list(merged.values()),
             extra_secrets=extra_secrets,
             secrets_known=secrets_known,
         )
@@ -1675,12 +1688,26 @@ class PluginManager:
                 assert self._host is not None
                 with account_context(account_id), contextlib.suppress(Exception):
                     await self._host.call(runtime, "on_disconnect")
+            snapshot = await self._secret_snapshot(slug)
+            if snapshot:
+                self.retain_secrets(slug, snapshot)
             deleted = await self._state.delete_account(slug, account_id)
             if not deleted:
                 raise PluginConnectError("not_found", "No such account.")
             await self._state.delete_oauth_states(slug, account_id)
             if runtime is not None:
                 runtime.account_statuses.pop(account_id, None)
+            if (
+                self.loading_enabled
+                and runtime is not None
+                and runtime.instance is not None
+            ):
+                await self._refresh_tools(
+                    runtime,
+                    record,
+                    extra_secrets=(snapshot or ()),
+                    secrets_known=snapshot is not None,
+                )
             await self._refresh_accounts_view(slug)
             await self._log_safe(slug, f"Account '{account_id}' was deleted.")
 

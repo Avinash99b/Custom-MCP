@@ -38,7 +38,7 @@ class Plugin(MCPPlugin):
         return [AuthMode.API_KEY]
 
     def list_tools(self):
-        return [
+        tools = [
             Tool(
                 name="whoami",
                 description="Return the active account credential.",
@@ -58,6 +58,15 @@ class Plugin(MCPPlugin):
                 },
             ),
         ]
+        if self.ctx.secrets.get("core.api_key"):
+            tools.append(
+                Tool(
+                    name="gated",
+                    description="Only listed when the active account has a key.",
+                    input_schema={"type": "object", "properties": {}},
+                )
+            )
+        return tools
 
     def connect(self):
         if self.ctx.secrets.get("core.api_key"):
@@ -89,6 +98,8 @@ class Plugin(MCPPlugin):
             return ToolResult.success(
                 {"plugin_account": args["account"], "key": after}
             )
+        if name == "gated":
+            return ToolResult.success({"account": self.ctx.account_id, "key": after})
         return ToolResult.failure("not_found", "unknown tool")
 '''
 
@@ -221,8 +232,18 @@ async def test_account_crud_schema_injection_and_call_routing(
     assert "account" in props and "mcp_account" in props
     assert "mcp_account" in clash["input_schema"]["required"]
 
-    await _connect(plugin_client, "default", "default-secret-key")
+    # Connecting only a non-default account must still refresh the union of
+    # plugin tools (including tools gated on that account's stored key).
     await _connect(plugin_client, "work", "work-secret-key")
+    after_work_connect = (
+        await plugin_client.get(f"/api/plugins/{SLUG}", headers=AUTH)
+    ).json()
+    assert "gated" in {t["name"] for t in after_work_connect["tools"]}
+    await _connect(plugin_client, "default", "default-secret-key")
+    after_connect = (
+        await plugin_client.get(f"/api/plugins/{SLUG}", headers=AUTH)
+    ).json()
+    assert "gated" in {t["name"] for t in after_connect["tools"]}
 
     # Root multiplexer: search sees injected schema, call routing validates and strips.
     async with _wire(app, "/mcp/") as mux:
