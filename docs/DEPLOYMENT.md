@@ -21,14 +21,15 @@ Docker. Read [`docs/SECURITY.md`](SECURITY.md) first.
 - Docker Engine with the Compose v2 plugin.
 - A persistent block disk/volume mounted at `/data` (6 GB recommended).
 - A public HTTPS origin with a TLS-terminating reverse proxy.
-- A strong owner secret (`MCP_SECRET`) and a separate credential master key
-  (`CREDENTIALS_MASTER_KEY`).
+- An MCP secret (`MCP_SECRET`), a dashboard password (`DASHBOARD_PASS`) and a
+  separate credential master key (`CREDENTIALS_MASTER_KEY`).
 
 ## Required environment
 
 | Variable | Required | Notes |
 |----------|----------|-------|
-| `MCP_SECRET` | **Yes** | Owner secret, at least 16 characters. Used for API/MCP bearer auth and dashboard login. Generate with `python -c "import secrets; print(secrets.token_urlsafe(48))"`. |
+| `MCP_SECRET` | **Yes** | Bearer secret for API/MCP auth. Not accepted for dashboard login. No length/complexity restrictions; a strong value is recommended (`python -c "import secrets; print(secrets.token_urlsafe(48))"`). |
+| `DASHBOARD_PASS` | **Yes** | Password for dashboard login (`/login`). Not accepted as an MCP bearer token. No length/complexity restrictions. |
 | `CREDENTIALS_MASTER_KEY` | **Yes** | 32-byte AES-256-GCM key encoded as URL-safe base64 or 64 hex chars. Generate with `python -c "import base64,secrets; print(base64.urlsafe_b64encode(secrets.token_bytes(32)).decode())"`. Set it in the hosting platform's secret settings and keep an offline copy. There is no default or auto-generated key. Startup fails if it is missing or cannot decrypt existing credentials. Read once at startup and removed from `os.environ`. |
 | `BASE_URL` | **Yes** | Public bare `http(s)` origin, no path/trailing slash/query. `https://` enables Secure session cookies. |
 
@@ -51,7 +52,7 @@ uvicorn worker is configured, or if another process holds the instance lock.
 ```bash
 docker build -t custom-mcp .
 cp .env.example .env
-# edit .env: set MCP_SECRET, BASE_URL and CREDENTIALS_MASTER_KEY
+# edit .env: set MCP_SECRET, DASHBOARD_PASS, BASE_URL and CREDENTIALS_MASTER_KEY
 docker compose up -d --build
 docker compose ps
 curl -fsS http://127.0.0.1:8000/healthz
@@ -64,7 +65,7 @@ endpoint. Stop with `docker compose down` (keeps the `data` volume);
 `docker compose down -v` deletes it.
 
 Open the dashboard at `/`; unauthenticated browsers are redirected to `/login`
-and sign in with `MCP_SECRET`.
+and sign in with `DASHBOARD_PASS`.
 
 ## HTTPS reverse proxy (nginx)
 
@@ -149,7 +150,7 @@ Restore them with the same `CREDENTIALS_MASTER_KEY`.
    Startup fails rather than starting with undecryptable credentials.
 2. **Trusted plugin code can read the remaining environment.** Plugins are
    trusted in-process Python. The master key is removed from `os.environ` at
-   startup, but a plugin can still read `MCP_SECRET`, `DATA_DIR` and other
+   startup, but a plugin can still read `MCP_SECRET`, `DASHBOARD_PASS`, `DATA_DIR` and other
    variables, access the network/filesystem as the runtime user, and inspect
    in-process state. There is no sandbox. Only install plugins you trust.
 3. **Backups are sensitive.** New backups keep secrets encrypted, but contain
@@ -167,6 +168,7 @@ Restore them with the same `CREDENTIALS_MASTER_KEY`.
 ```bash
 uv sync
 export MCP_SECRET="a-strong-secret-value"
+export DASHBOARD_PASS="a-dashboard-password"
 export CREDENTIALS_MASTER_KEY="$(python -c 'import base64,secrets; print(base64.urlsafe_b64encode(secrets.token_bytes(32)).decode())')"
 export BASE_URL="http://127.0.0.1:8000"
 export DATA_DIR="./data"

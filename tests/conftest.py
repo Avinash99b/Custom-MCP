@@ -17,7 +17,7 @@ from custom_mcp.config import Settings
 from custom_mcp.logging import JsonFormatter
 from custom_mcp.main import create_app
 from custom_mcp.storage.state import AsyncStateStore, StateStore, create_state_store
-from tests.helpers import TEST_SECRET, JsonLogCapture, build_env
+from tests.helpers import TEST_DASHBOARD_PASS, JsonLogCapture, build_env
 
 
 @pytest.fixture
@@ -66,7 +66,7 @@ async def client(app: Starlette) -> AsyncIterator[httpx.AsyncClient]:
 
 @pytest.fixture
 def secret() -> str:
-    return TEST_SECRET
+    return TEST_DASHBOARD_PASS
 
 
 @pytest.fixture

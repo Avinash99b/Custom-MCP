@@ -218,6 +218,7 @@ refuses new scripts, then returns busy for new calls.
 
 ```bash
 export MCP_SECRET="a-strong-secret-value"
+export DASHBOARD_PASS="a-dashboard-password"
 export CREDENTIALS_MASTER_KEY="$(python -c 'import base64,secrets; print(base64.urlsafe_b64encode(secrets.token_bytes(32)).decode())')"
 export BASE_URL="https://mcp.example.com"
 export DATA_DIR="./data"
@@ -376,14 +377,16 @@ upgrade from Redis, master-key handling and logs — is in
 
 ```bash
 docker build -t custom-mcp .
-cp .env.example .env          # set MCP_SECRET, BASE_URL and CREDENTIALS_MASTER_KEY
+cp .env.example .env          # set MCP_SECRET, DASHBOARD_PASS, BASE_URL and CREDENTIALS_MASTER_KEY
 docker compose up -d --build
 curl -fsS http://127.0.0.1:8000/healthz   # {"status":"ok"}
 ```
 
-`MCP_SECRET` (at least 16 characters), `CREDENTIALS_MASTER_KEY` (32-byte key as
-base64/64-hex) and `BASE_URL` (a bare `http(s)` origin) are required; the
-service fails fast at startup without them, if existing credentials cannot be
+`MCP_SECRET` (MCP/API bearer auth), `DASHBOARD_PASS` (dashboard login),
+`CREDENTIALS_MASTER_KEY` (32-byte key as base64/64-hex) and `BASE_URL` (a bare
+`http(s)` origin) are required. The password variables have no length or
+complexity restrictions, but strong values are recommended; the service fails
+fast at startup without them, if existing credentials cannot be
 decrypted, if `DATA_DIR` is not writable, if more than one worker is configured,
 or if another process holds the instance lock. The health endpoint is
 `GET /healthz`.
@@ -394,7 +397,7 @@ or if another process holds the instance lock. The health endpoint is
   platform secret settings and an offline copy outside `/data`. Never commit it;
   no default key exists.
 - Plugins are **trusted in-process code** and can read the remaining environment
-  (`MCP_SECRET`, `DATA_DIR`, ...). The master key is removed from `os.environ` at
+  (`MCP_SECRET`, `DASHBOARD_PASS`, `DATA_DIR`, ...). The master key is removed from `os.environ` at
   startup, but there is no sandbox. Only install plugins you trust.
 - New backups keep secrets encrypted but contain account metadata/plaintext
   plugin data; legacy v1 backups are plaintext. Treat every backup as sensitive.
@@ -411,7 +414,9 @@ The security checklist mapping each control to its implementation and tests is i
 
 Open the dashboard in a browser at `/`. An unauthenticated browser request to
 `/` is answered by the server with a redirect to `/login`, where you sign in with
-the owner secret (the `MCP_SECRET` value). After signing in you land on the
+the dashboard password (the `DASHBOARD_PASS` value). `MCP_SECRET` is only for
+MCP/API bearer authentication and is not accepted by dashboard login. After
+signing in you land on the
 dashboard at the `#/` route. The page is plain HTML/CSS/vanilla JavaScript
 served from `/static` with no build step, and every view is rendered from
 same-origin JSON endpoints using DOM APIs only.

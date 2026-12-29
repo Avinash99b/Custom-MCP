@@ -1,7 +1,7 @@
 # Custom MCP gateway — single-instance, SQLite-backed Compose stack.
 #
 # Usage:
-#   cp .env.example .env          # then edit MCP_SECRET, BASE_URL and CREDENTIALS_MASTER_KEY
+#   cp .env.example .env          # then edit MCP_SECRET, DASHBOARD_PASS, BASE_URL and CREDENTIALS_MASTER_KEY
 #   docker compose up -d
 #
 # Topology: one `app` container, one uvicorn worker, one exclusive instance
@@ -28,6 +28,7 @@ services:
         required: false
     environment:
       MCP_SECRET: ${MCP_SECRET:-}
+      DASHBOARD_PASS: ${DASHBOARD_PASS:-}
       CREDENTIALS_MASTER_KEY: ${CREDENTIALS_MASTER_KEY:-}
       BASE_URL: ${BASE_URL:-}
       DATA_DIR: /data

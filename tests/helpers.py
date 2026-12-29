@@ -16,6 +16,7 @@ from starlette.requests import Request
 from tests.runtime_cases.builders import make_runtime_zip
 
 TEST_SECRET = "correct-horse-battery-staple"
+TEST_DASHBOARD_PASS = "dashboard-login-password"
 TEST_MASTER_KEY = base64.urlsafe_b64encode(
     b"0123456789abcdef0123456789abcdef"
 ).decode()
@@ -133,6 +134,7 @@ def build_env(**overrides: str | None) -> dict[str, str]:
     """
     env: dict[str, str] = {
         "MCP_SECRET": TEST_SECRET,
+        "DASHBOARD_PASS": TEST_DASHBOARD_PASS,
         "BASE_URL": TEST_BASE_URL,
         "CREDENTIALS_MASTER_KEY": TEST_MASTER_KEY,
     }
@@ -180,6 +182,7 @@ __all__ = [
     "HELLO_EXAMPLE_DIR",
     "PLUGIN_SOURCE",
     "TEST_BASE_URL",
+    "TEST_DASHBOARD_PASS",
     "TEST_MASTER_KEY",
     "TEST_SECRET",
     "JsonLogCapture",

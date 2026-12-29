@@ -29,7 +29,13 @@ from custom_mcp.mcp.router import MCPRouter
 from custom_mcp.plugins.host import PluginHost
 from custom_mcp.storage.state import AsyncStateStore, StateStore
 from mcp import ClientSession
-from tests.helpers import TEST_BASE_URL, TEST_SECRET, build_hello_zip, build_plugin_zip
+from tests.helpers import (
+    TEST_BASE_URL,
+    TEST_DASHBOARD_PASS,
+    TEST_SECRET,
+    build_hello_zip,
+    build_plugin_zip,
+)
 
 AUTH = {"Authorization": f"Bearer {TEST_SECRET}"}
 JSON_HEADERS = {"Accept": "application/json"}
@@ -181,7 +187,7 @@ async def test_mcp_requires_bearer_and_rejects_cookie_only(
 ) -> None:
     # A session cookie authenticates the dashboard but never the MCP endpoints.
     login = await life_client.post(
-        "/login", json={"secret": TEST_SECRET}, headers=JSON_HEADERS
+        "/login", json={"secret": TEST_DASHBOARD_PASS}, headers=JSON_HEADERS
     )
     assert login.status_code == 200
     cookie_only = await life_client.get("/mcp/hello", headers=JSON_HEADERS)

@@ -291,7 +291,7 @@ def create_app(
         cookie_secure=resolved.COOKIE_SECURE,
     )
     auth = authenticator if authenticator is not None else SecretAuthenticator(
-        resolved.MCP_SECRET, sessions
+        resolved.MCP_SECRET, resolved.DASHBOARD_PASS, sessions
     )
     limiter = LoginRateLimiter()
 

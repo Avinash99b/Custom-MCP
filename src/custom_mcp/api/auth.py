@@ -41,7 +41,7 @@ async def _read_secret(request: Request) -> str | None:
 
 
 async def login(request: Request) -> Response:
-    """Authenticate with the owner secret and start a session."""
+    """Authenticate with the dashboard password and start a session."""
     sessions: SessionService = request.app.state.sessions
     limiter: LoginRateLimiter = request.app.state.login_rate_limiter
     authenticator: Authenticator = request.app.state.authenticator

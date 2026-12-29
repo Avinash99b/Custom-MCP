@@ -17,7 +17,12 @@ from custom_mcp.auth.sessions import SESSION_KEY_PREFIX
 from custom_mcp.config import Settings
 from custom_mcp.main import create_app
 from custom_mcp.storage.state import AsyncStateStore, StateStore
-from tests.helpers import TEST_BASE_URL, TEST_SECRET, JsonLogCapture
+from tests.helpers import (
+    TEST_BASE_URL,
+    TEST_DASHBOARD_PASS,
+    TEST_SECRET,
+    JsonLogCapture,
+)
 
 JSON_HEADERS = {"Accept": "application/json"}
 HTML_HEADERS = {"Accept": "text/html"}
@@ -114,7 +119,9 @@ async def test_sync_close_runs_even_if_async_close_raises(
     assert closed["closed"] is True
 
 
-async def _login(client: httpx.AsyncClient, secret: str = TEST_SECRET) -> httpx.Response:
+async def _login(
+    client: httpx.AsyncClient, secret: str = TEST_DASHBOARD_PASS
+) -> httpx.Response:
     return await client.post("/login", json={"secret": secret}, headers=JSON_HEADERS)
 
 
@@ -172,7 +179,7 @@ async def test_login_success_sets_hardened_cookie(client: httpx.AsyncClient) -> 
     assert response.status_code == 200
     assert response.json() == {"authenticated": True}
     assert response.headers["cache-control"] == "no-store"
-    assert TEST_SECRET not in response.text
+    assert TEST_DASHBOARD_PASS not in response.text
 
     cookie = response.headers["set-cookie"].lower()
     assert cookie.startswith("session=")

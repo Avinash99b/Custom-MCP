@@ -1,7 +1,8 @@
 # Security model and checklist
 
 Custom MCP exposes hot-swappable ZIP plugins as streamable-HTTP MCP endpoints
-behind a single owner secret. This document maps implemented security controls
+behind separate MCP bearer (`MCP_SECRET`) and dashboard login (`DASHBOARD_PASS`)
+secrets. This document maps implemented security controls
 to source and tests, and lists accepted limitations.
 
 ## Trust model in one paragraph
@@ -23,7 +24,7 @@ process memory.
 | 1 | Public-route allowlist (only `/healthz`, `/login`, `/static/*`, public OAuth callback) | `auth/middleware.py`, `main.py` | `tests/unit/test_public_paths.py`, `tests/integration/test_app.py` |
 | 2 | Bearer-only MCP (session cookie never authenticates MCP) | `auth/middleware.py` | `tests/integration/test_app.py` |
 | 3 | Cookie CSRF Origin/Referer matching | `auth/middleware.py` | `tests/unit/test_origin.py`, `tests/integration/test_app.py` |
-| 4 | Constant-time secret comparison | `auth/secret.py` | `tests/unit/test_secret.py` |
+| 4 | Constant-time comparison with separate `MCP_SECRET` (bearer) and `DASHBOARD_PASS` (login) | `auth/secret.py`, `config.py` | `tests/unit/test_secret.py`, `tests/unit/test_config.py` |
 | 5 | Login rate limiting (per peer IP) | `auth/ratelimit.py`, `api/auth.py` | `tests/unit/test_ratelimit.py`, `tests/integration/test_app.py` |
 | 6 | Hardened session cookie; sessions stored server-side in SQLite with TTL | `auth/sessions.py`, `storage/state.py` | `tests/unit/test_sessions.py`, `tests/integration/test_app.py` |
 | 7 | Security headers and `no-store` on API/MCP/health | `api/errors.py`, `auth/middleware.py` | `tests/integration/test_app.py` |

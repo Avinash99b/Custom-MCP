@@ -10,7 +10,7 @@ import httpx
 import pytest_asyncio
 from starlette.applications import Starlette
 
-from tests.helpers import TEST_BASE_URL, TEST_SECRET, build_plugin_zip
+from tests.helpers import TEST_BASE_URL, TEST_DASHBOARD_PASS, build_plugin_zip
 from tests.unit.test_dashboard_source import REQUIRED_IDS
 
 JSON_HEADERS = {"Accept": "application/json"}
@@ -59,7 +59,7 @@ async def running_client(app: Starlette) -> AsyncIterator[httpx.AsyncClient]:
 
 
 async def _login(
-    client: httpx.AsyncClient, secret: str = TEST_SECRET
+    client: httpx.AsyncClient, secret: str = TEST_DASHBOARD_PASS
 ) -> httpx.Response:
     return await client.post("/login", json={"secret": secret}, headers=JSON_HEADERS)
 

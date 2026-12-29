@@ -29,29 +29,34 @@ def extract_bearer_token(request: Request) -> str | None:
 
 
 class SecretAuthenticator(Authenticator):
-    """Authenticate the single owner via a shared secret.
+    """Authenticate the single owner via separate MCP and dashboard secrets.
 
-    A valid ``Authorization: Bearer <secret>`` yields a ``bearer`` principal.
-    Otherwise a valid Redis-backed dashboard session cookie yields a ``session``
-    principal. Comparisons are constant-time over UTF-8 bytes.
+    A valid ``Authorization: Bearer <MCP_SECRET>`` yields a ``bearer``
+    principal. Otherwise a valid dashboard session cookie yields a ``session``
+    principal. Dashboard login checks ``DASHBOARD_PASS``, which is never accepted
+    as an MCP bearer token. Comparisons are constant-time over UTF-8 bytes.
     """
 
     def __init__(
         self,
-        secret: str,
+        mcp_secret: str,
+        dashboard_pass: str,
         sessions: SessionService,
         *,
         subject: str = OWNER_SUBJECT,
     ) -> None:
-        self._secret_bytes = secret.encode("utf-8")
+        self._mcp_secret_bytes = mcp_secret.encode("utf-8")
+        self._dashboard_pass_bytes = dashboard_pass.encode("utf-8")
         self._sessions = sessions
         self._subject = subject
 
     def verify_login_secret(self, candidate: str) -> bool:
-        return hmac.compare_digest(candidate.encode("utf-8"), self._secret_bytes)
+        return hmac.compare_digest(
+            candidate.encode("utf-8"), self._dashboard_pass_bytes
+        )
 
     def _verify_bearer(self, token: str) -> bool:
-        return hmac.compare_digest(token.encode("utf-8"), self._secret_bytes)
+        return hmac.compare_digest(token.encode("utf-8"), self._mcp_secret_bytes)
 
     async def authenticate(self, request: Request) -> Principal | None:
         token = extract_bearer_token(request)

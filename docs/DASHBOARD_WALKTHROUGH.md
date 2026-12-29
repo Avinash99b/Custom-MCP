@@ -14,7 +14,8 @@ drives the real static UI against the real REST API and the real MCP endpoint.
 You need:
 
 - a writable `DATA_DIR` (default `./data`) for the SQLite state database and plugin files;
-- an owner secret of at least 16 characters, exported as `MCP_SECRET`;
+- an MCP bearer secret exported as `MCP_SECRET`;
+- a dashboard login password exported as `DASHBOARD_PASS`;
 - `BASE_URL` set to the origin you will open in the browser (for local use,
   `http://localhost:8000`);
 - the three example packages (hello, apikey_demo, oauth_demo) built as ZIPs;
@@ -24,6 +25,7 @@ Start the app:
 
 ```bash
 export MCP_SECRET="a-strong-secret-value-please"
+export DASHBOARD_PASS="a-dashboard-password"
 export BASE_URL="http://localhost:8000"
 uv run custom-mcp
 ```
@@ -58,8 +60,8 @@ name, so `apikey_demo.zip` installs the plugin with slug `apikey-demo`.
 1. Open `http://localhost:8000/` in the browser.
    **Expected:** there is no session cookie yet, so the server answers the
    browser GET with a `302` redirect. The address bar shows `/login`, and the
-   **Sign in** page renders with an **Owner secret** password field.
-2. Type the `MCP_SECRET` value and submit the form.
+   **Sign in** page renders with a **Dashboard password** field.
+2. Type the `DASHBOARD_PASS` value and submit the form.
    **Expected:** the page replaces to `/` and the dashboard grid renders. You
    land on the grid route (`#/`; an empty hash is treated as the grid). The
    summary strip shows zero plugins and the grid shows its empty state. The only

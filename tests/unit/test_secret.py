@@ -12,7 +12,9 @@ from tests.helpers import make_request
 
 @pytest.fixture
 def authenticator(settings, sessions: SessionService) -> SecretAuthenticator:
-    return SecretAuthenticator(settings.MCP_SECRET, sessions)
+    return SecretAuthenticator(
+        settings.MCP_SECRET, settings.DASHBOARD_PASS, sessions
+    )
 
 
 async def test_valid_bearer_yields_bearer_principal(
@@ -58,16 +60,28 @@ async def test_unknown_session_cookie_rejected(authenticator: SecretAuthenticato
 async def test_verify_login_secret_constant_time_compare(
     authenticator: SecretAuthenticator, settings
 ) -> None:
-    assert authenticator.verify_login_secret(settings.MCP_SECRET) is True
+    assert authenticator.verify_login_secret(settings.DASHBOARD_PASS) is True
     assert authenticator.verify_login_secret("wrong") is False
     assert authenticator.verify_login_secret("") is False
+
+
+async def test_mcp_and_dashboard_secrets_are_not_interchangeable(
+    authenticator: SecretAuthenticator, settings
+) -> None:
+    # MCP_SECRET authenticates MCP bearer traffic, not dashboard login.
+    assert authenticator.verify_login_secret(settings.MCP_SECRET) is False
+    # DASHBOARD_PASS authenticates dashboard login, not MCP bearer traffic.
+    request = make_request(
+        headers={"Authorization": f"Bearer {settings.DASHBOARD_PASS}"}
+    )
+    assert await authenticator.authenticate(request) is None
 
 
 async def test_secret_with_surrounding_spaces_compares_exact(
     sessions: SessionService,
 ) -> None:
-    spaced = "  abcdefghijklmnop  "
-    auth = SecretAuthenticator(spaced, sessions)
+    spaced = "  pass  "
+    auth = SecretAuthenticator("mcp-secret", spaced, sessions)
     assert auth.verify_login_secret(spaced) is True
     assert auth.verify_login_secret(spaced.strip()) is False
 
@@ -76,7 +90,7 @@ async def test_bearer_token_is_compared_without_stripping(
     sessions: SessionService,
 ) -> None:
     secret = "exact-secret-with-no-spaces"
-    auth = SecretAuthenticator(secret, sessions)
+    auth = SecretAuthenticator(secret, "dashboard-pass", sessions)
 
     exact = make_request(headers={"Authorization": f"Bearer {secret}"})
     assert await auth.authenticate(exact) is not None
@@ -92,7 +106,7 @@ async def test_bearer_matches_secret_with_embedded_trailing_space(
     sessions: SessionService,
 ) -> None:
     secret = "spaced-secret "
-    auth = SecretAuthenticator(secret, sessions)
+    auth = SecretAuthenticator(secret, "dashboard-pass", sessions)
 
     exact = make_request(headers={"Authorization": f"Bearer {secret}"})
     assert await auth.authenticate(exact) is not None

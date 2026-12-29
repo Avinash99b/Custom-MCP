@@ -17,7 +17,6 @@ DEFAULT_DATA_DIR = "./data"
 DEFAULT_HOST = "0.0.0.0"
 DEFAULT_PORT = 8000
 DEFAULT_LOG_LEVEL = "INFO"
-MIN_SECRET_LENGTH = 16
 
 _LOG_LEVELS = frozenset({"CRITICAL", "ERROR", "WARNING", "INFO", "DEBUG", "NOTSET"})
 _TRUE_VALUES = frozenset({"1", "true", "t", "yes", "y", "on"})
@@ -142,6 +141,7 @@ class Settings:
     """Validated, immutable runtime configuration."""
 
     MCP_SECRET: str = field(repr=False)
+    DASHBOARD_PASS: str = field(repr=False)
     BASE_URL: str
     CREDENTIALS_MASTER_KEY: str = field(repr=False)
     DATA_DIR: str
@@ -194,10 +194,10 @@ class Settings:
         secret = env.get("MCP_SECRET")
         if secret is None or secret.strip() == "":
             raise ConfigError("MCP_SECRET is required")
-        if len(secret) < MIN_SECRET_LENGTH:
-            raise ConfigError(
-                f"MCP_SECRET must be at least {MIN_SECRET_LENGTH} characters"
-            )
+
+        dashboard_pass = env.get("DASHBOARD_PASS")
+        if dashboard_pass is None or dashboard_pass.strip() == "":
+            raise ConfigError("DASHBOARD_PASS is required")
 
         master_key = env.get("CREDENTIALS_MASTER_KEY")
         if master_key is None or master_key.strip() == "":
@@ -217,6 +217,7 @@ class Settings:
 
         return cls(
             MCP_SECRET=secret,
+            DASHBOARD_PASS=dashboard_pass,
             BASE_URL=base_url,
             CREDENTIALS_MASTER_KEY=master_key,
             DATA_DIR=env.get("DATA_DIR", DEFAULT_DATA_DIR).strip() or DEFAULT_DATA_DIR,

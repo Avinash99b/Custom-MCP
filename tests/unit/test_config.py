@@ -5,12 +5,19 @@ from __future__ import annotations
 import pytest
 
 from custom_mcp.config import ConfigError, Settings, get_settings
-from tests.helpers import TEST_BASE_URL, TEST_MASTER_KEY, TEST_SECRET, build_env
+from tests.helpers import (
+    TEST_BASE_URL,
+    TEST_DASHBOARD_PASS,
+    TEST_MASTER_KEY,
+    TEST_SECRET,
+    build_env,
+)
 
 
 def test_valid_settings_from_env() -> None:
     settings = Settings.from_env(build_env())
     assert settings.MCP_SECRET == TEST_SECRET
+    assert settings.DASHBOARD_PASS == TEST_DASHBOARD_PASS
     assert settings.BASE_URL == TEST_BASE_URL
     assert settings.DATA_DIR == "./data"
     assert settings.HOST == "0.0.0.0"
@@ -45,9 +52,9 @@ def test_missing_secret_fails() -> None:
         Settings.from_env(build_env(MCP_SECRET=None))
 
 
-def test_short_secret_fails() -> None:
-    with pytest.raises(ConfigError, match="at least 16"):
-        Settings.from_env(build_env(MCP_SECRET="short"))
+def test_missing_dashboard_pass_fails() -> None:
+    with pytest.raises(ConfigError, match="DASHBOARD_PASS is required"):
+        Settings.from_env(build_env(DASHBOARD_PASS=None))
 
 
 def test_whitespace_only_secret_fails() -> None:
@@ -55,22 +62,37 @@ def test_whitespace_only_secret_fails() -> None:
         Settings.from_env(build_env(MCP_SECRET=" " * 32))
 
 
-def test_exactly_min_length_secret_accepted() -> None:
-    settings = Settings.from_env(build_env(MCP_SECRET="a" * 16))
-    assert settings.MCP_SECRET == "a" * 16
+def test_whitespace_only_dashboard_pass_fails() -> None:
+    with pytest.raises(ConfigError, match="DASHBOARD_PASS is required"):
+        Settings.from_env(build_env(DASHBOARD_PASS=" " * 32))
+
+
+def test_short_secrets_are_accepted_without_length_restrictions() -> None:
+    settings = Settings.from_env(build_env(MCP_SECRET="a", DASHBOARD_PASS="b"))
+    assert settings.MCP_SECRET == "a"
+    assert settings.DASHBOARD_PASS == "b"
 
 
 def test_secret_preserves_surrounding_whitespace() -> None:
     secret = "  abcdefghijklmnop  "
-    settings = Settings.from_env(build_env(MCP_SECRET=secret))
+    dashboard_pass = "  dashboard-pass  "
+    settings = Settings.from_env(
+        build_env(MCP_SECRET=secret, DASHBOARD_PASS=dashboard_pass)
+    )
     assert secret == settings.MCP_SECRET
+    assert dashboard_pass == settings.DASHBOARD_PASS
 
 
 def test_secret_is_redacted_in_repr() -> None:
     secret = "  abcdefghijklmnop  "
-    settings = Settings.from_env(build_env(MCP_SECRET=secret))
+    dashboard_pass = "  dashboard-pass  "
+    settings = Settings.from_env(
+        build_env(MCP_SECRET=secret, DASHBOARD_PASS=dashboard_pass)
+    )
     assert secret not in repr(settings)
+    assert dashboard_pass not in repr(settings)
     assert "MCP_SECRET" not in repr(settings)
+    assert "DASHBOARD_PASS" not in repr(settings)
 
 
 def test_missing_base_url_fails() -> None:
@@ -177,6 +199,7 @@ def test_master_key_is_redacted_in_repr() -> None:
 
 def test_get_settings_is_cached(monkeypatch: pytest.MonkeyPatch) -> None:
     monkeypatch.setenv("MCP_SECRET", TEST_SECRET)
+    monkeypatch.setenv("DASHBOARD_PASS", TEST_DASHBOARD_PASS)
     monkeypatch.setenv("BASE_URL", TEST_BASE_URL)
     monkeypatch.setenv("CREDENTIALS_MASTER_KEY", TEST_MASTER_KEY)
     get_settings.cache_clear()

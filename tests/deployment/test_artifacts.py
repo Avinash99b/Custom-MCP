@@ -248,6 +248,7 @@ PLACEHOLDER_MARKERS = (
 def test_env_example_exists_and_documents_required_settings() -> None:
     values = _parse_env(_read(ENV_EXAMPLE))
     assert "MCP_SECRET" in values
+    assert "DASHBOARD_PASS" in values
     assert "CREDENTIALS_MASTER_KEY" in values
     assert "REDIS_URL" not in values
     assert "BASE_URL" in values
@@ -258,12 +259,12 @@ def test_env_example_secret_is_not_a_real_secret() -> None:
     values = _parse_env(_read(ENV_EXAMPLE))
     master = values["CREDENTIALS_MASTER_KEY"].lower()
     assert any(marker in master for marker in PLACEHOLDER_MARKERS)
-    value = values["MCP_SECRET"]
-    assert value, "MCP_SECRET placeholder must be present"
-    assert len(value) >= 16, "the placeholder should show the minimum length"
-    lowered = value.lower()
-    assert any(marker in lowered for marker in PLACEHOLDER_MARKERS), value
-    assert not _looks_like_real_secret(value), "placeholder looks like a real secret"
+    for key in ("MCP_SECRET", "DASHBOARD_PASS"):
+        value = values[key]
+        assert value, f"{key} placeholder must be present"
+        lowered = value.lower()
+        assert any(marker in lowered for marker in PLACEHOLDER_MARKERS), value
+        assert not _looks_like_real_secret(value), "placeholder looks like a real secret"
 
 
 def test_env_example_notes_cookie_secure_derivation() -> None:
