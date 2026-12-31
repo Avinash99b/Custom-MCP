@@ -58,7 +58,15 @@ class El {
     this.checked = false;
   }
   get firstChild() { return this._children.length ? this._children[0] : null; }
-  appendChild(c) { this._children.push(c); return c; }
+  appendChild(c) {
+    if (c && c.isFragment && c._children) {
+      for (const child of c._children) { this._children.push(child); }
+      c._children = [];
+      return c;
+    }
+    this._children.push(c);
+    return c;
+  }
   removeChild(c) {
     const i = this._children.indexOf(c);
     if (i >= 0) { this._children.splice(i, 1); }
@@ -119,6 +127,11 @@ function makeEnv() {
     },
     createElement(tag) { return new El(tag); },
     createTextNode(text) { return { __text: String(text) }; },
+    createDocumentFragment() {
+      const f = new El("#fragment");
+      f.isFragment = true;
+      return f;
+    },
   };
 
   const listeners = {};
@@ -893,6 +906,93 @@ async function scenarioSignInStatusError() {
   };
 }
 
+function findTag(node, tag) {
+  const out = [];
+  const kids = node && node._children ? node._children : [];
+  for (const child of kids) {
+    if (!child) { continue; }
+    if (child.tagName === tag) { out.push(child); }
+    if (child._children) { out.push(...findTag(child, tag)); }
+  }
+  return out;
+}
+
+// Accounts render at the top for the active plugin, old accounts clear on route
+// changes, tool schemas stay lazy until opened, and unchanged tool sections are
+// not rebuilt on refresh.
+async function scenarioAccountsAndTools() {
+  const env = makeEnv();
+  vm.runInContext(source, env.sandbox, { filename: "app.js" });
+  await tick();
+  await tick();
+
+  env.setHash("#/plugins/alpha-key");
+  env.fireHash();
+  await tick();
+  const rich = detail("alpha-key");
+  rich.accounts = [{
+    id: "default",
+    label: "Default account",
+    status: "connected",
+    secret_names: ["api_key"],
+    note: "main",
+  }];
+  rich.tools = [
+    {
+      name: "alpha_tool",
+      description: "Does alpha",
+      input_schema: { type: "object", properties: { x: { type: "string" } } },
+    },
+    { name: "beta_tool", description: "Does beta", input_schema: { type: "object" } },
+  ];
+  env.resolveDetail("alpha-key", env.makeResponse(200, rich));
+  await tick();
+  await tick();
+
+  const accountRows = env.registry["detail-accounts"]._children.length;
+  const toolNames = findTag(env.registry["detail-tools"], "H4").map((n) => n._text);
+  const toolDescriptions = findTag(env.registry["detail-tools"], "P").map((n) => n._text);
+  const preBeforeOpen = findTag(env.registry["detail-tools"], "PRE").length;
+  const schemas = findTag(env.registry["detail-tools"], "DETAILS");
+  schemas[0].open = true;
+  schemas[0].dispatch("toggle");
+  const preAfterOpen = findTag(env.registry["detail-tools"], "PRE");
+
+  const firstToolNode = env.registry["detail-tools"]._children[0];
+  env.registry["detail-multiplex"].checked = false;
+  env.registry["detail-multiplex"].dispatch("change");
+  await tick();
+  await tick();
+  if (env.detailQueue("alpha-key").length) {
+    env.resolveDetail("alpha-key", env.makeResponse(200, rich));
+  }
+  await tick();
+  await tick();
+  await tick();
+  const sameToolNode = env.registry["detail-tools"]._children[0] === firstToolNode;
+
+  env.setHash("#/plugins/beta-key");
+  env.fireHash();
+  await tick();
+  const loadingAccounts = env.registry["detail-accounts"]._children[0]._text;
+  env.resolveDetail("beta-key", env.makeResponse(200, detail("beta-key")));
+  await tick();
+  await tick();
+  const emptyAccounts = env.registry["detail-accounts"]._children.map((n) => n._text);
+
+  return {
+    account_rows: accountRows,
+    tool_names: toolNames,
+    tool_descriptions: toolDescriptions,
+    pre_before_open: preBeforeOpen,
+    pre_after_open_count: preAfterOpen.length,
+    pre_after_open_text: preAfterOpen.length ? preAfterOpen[0]._text : "",
+    same_tool_node: sameToolNode,
+    loading_accounts: loadingAccounts,
+    empty_accounts: emptyAccounts,
+  };
+}
+
 // The connect helper text distinguishes a stored OAuth client id from none.
 async function scenarioConnectInfo() {
   const env = makeEnv();
@@ -966,6 +1066,7 @@ const scenarios = {
   sign_in_navigate_away: scenarioSignInNavigateAwayRedirect,
   sign_in_status_error: scenarioSignInStatusError,
   connect_info: scenarioConnectInfo,
+  accounts_tools: scenarioAccountsAndTools,
 };
 
 (scenarios[scenario] || scenarioRace)()
@@ -1153,3 +1254,16 @@ def test_connect_info_reflects_stored_credentials(tmp_path: Path) -> None:
     assert "client id" in result["missing"].lower(), result
     assert result["api_key_sign_in_hidden"] is True, result
     assert result["oauth_sign_in_visible"] is True, result
+
+
+def test_accounts_render_clear_schemas_are_lazy_and_tools_are_cached(tmp_path: Path) -> None:
+    result = _run("accounts_tools", tmp_path)
+    assert result["account_rows"] == 1, result
+    assert result["tool_names"] == ["alpha_tool", "beta_tool"], result
+    assert result["tool_descriptions"] == ["Does alpha", "Does beta"], result
+    assert result["pre_before_open"] == 0, result
+    assert result["pre_after_open_count"] == 1, result
+    assert '"type": "object"' in result["pre_after_open_text"], result
+    assert result["same_tool_node"] is True, result
+    assert result["loading_accounts"] == "Loading accounts…", result
+    assert result["empty_accounts"] == ["No accounts."], result

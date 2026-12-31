@@ -36,6 +36,7 @@
   var renderTokens = {};
   var lastPlugins = [];
   var backupSelection = {};
+  var detailCache = {};
 
   // Every asynchronous render gets a token; a response only renders when it is
   // still the newest request of its kind *and* (for plugin views) the route still
@@ -114,6 +115,35 @@
     while (node.firstChild) {
       node.removeChild(node.firstChild);
     }
+  }
+
+  function fragment() {
+    return document.createDocumentFragment();
+  }
+
+  function fingerprint(value) {
+    try {
+      var serialized = JSON.stringify(value === undefined ? null : value);
+      return typeof serialized === "string" ? serialized : null;
+    } catch (err) {
+      return null;
+    }
+  }
+
+  // Rebuild a detail section only when its data actually changed. Fingerprints
+  // are reset on route changes/loading so stale nodes never leak across plugins.
+  function cachedRender(key, value, render) {
+    var print = fingerprint(value);
+    if (print !== null && detailCache[key] === print) {
+      return false;
+    }
+    render();
+    detailCache[key] = print;
+    return true;
+  }
+
+  function resetDetailCache() {
+    detailCache = {};
   }
 
   function setHidden(id, hidden) {
@@ -407,9 +437,11 @@
 
     var grid = byId("plugin-grid");
     clear(grid);
+    var gridFragment = fragment();
     for (i = 0; i < list.length; i += 1) {
-      grid.appendChild(renderCard(list[i] || {}));
+      gridFragment.appendChild(renderCard(list[i] || {}));
     }
+    grid.appendChild(gridFragment);
     byId("empty-state").hidden = list.length !== 0;
 
     lastPlugins = list;
@@ -436,191 +468,249 @@
   // --- detail dialog ------------------------------------------------------
 
   function renderDetailFacts(detail) {
-    byId("detail-status").textContent = statusLabel(detail.status);
-    byId("detail-load-state").textContent = loadLabel(detail.load_state);
-    byId("detail-auth-mode").textContent = detail.auth_mode || "None selected";
-    byId("detail-load-error").textContent = detail.load_error || "None";
-    byId("detail-last-error").textContent = detail.last_error || "None";
-    byId("detail-installed").textContent = detail.installed_at || "Unknown";
-    byId("detail-last-ping").textContent = detail.last_ping_at || "Never";
+    cachedRender(
+      "facts",
+      [
+        detail.status,
+        detail.load_state,
+        detail.auth_mode,
+        detail.load_error,
+        detail.last_error,
+        detail.installed_at,
+        detail.last_ping_at,
+      ],
+      function () {
+        byId("detail-status").textContent = statusLabel(detail.status);
+        byId("detail-load-state").textContent = loadLabel(detail.load_state);
+        byId("detail-auth-mode").textContent = detail.auth_mode || "None selected";
+        byId("detail-load-error").textContent = detail.load_error || "None";
+        byId("detail-last-error").textContent = detail.last_error || "None";
+        byId("detail-installed").textContent = detail.installed_at || "Unknown";
+        byId("detail-last-ping").textContent = detail.last_ping_at || "Never";
+      }
+    );
   }
 
   function renderManifest(manifest) {
-    var container = byId("detail-manifest");
-    clear(container);
-    if (!manifest || typeof manifest !== "object") {
-      append(container, el("dd", { class: "muted", text: "Manifest unavailable." }));
-      return;
-    }
-    var fields = [
-      ["Name", manifest.name],
-      ["Display name", manifest.display_name],
-      ["Version", manifest.version],
-      ["Description", manifest.description],
-      ["Entry point", manifest.entry],
-      [
-        "Auth modes",
-        Array.isArray(manifest.auth_modes)
-          ? manifest.auth_modes.join(", ")
-          : manifest.auth_modes,
-      ],
-      ["Min core version", manifest.min_core_version],
-    ];
-    for (var i = 0; i < fields.length; i += 1) {
-      var value = fields[i][1];
-      if (value === undefined || value === null || value === "") {
-        continue;
+    cachedRender("manifest", manifest || null, function () {
+      var container = byId("detail-manifest");
+      clear(container);
+      if (!manifest || typeof manifest !== "object") {
+        append(container, el("dd", { class: "muted", text: "Manifest unavailable." }));
+        return;
       }
-      append(container, el("dt", { text: fields[i][0] }));
-      append(container, el("dd", { text: String(value) }));
-    }
+      var fields = [
+        ["Name", manifest.name],
+        ["Display name", manifest.display_name],
+        ["Version", manifest.version],
+        ["Description", manifest.description],
+        ["Entry point", manifest.entry],
+        [
+          "Auth modes",
+          Array.isArray(manifest.auth_modes)
+            ? manifest.auth_modes.join(", ")
+            : manifest.auth_modes,
+        ],
+        ["Min core version", manifest.min_core_version],
+      ];
+      var manifestFragment = fragment();
+      for (var i = 0; i < fields.length; i += 1) {
+        var value = fields[i][1];
+        if (value === undefined || value === null || value === "") {
+          continue;
+        }
+        append(manifestFragment, el("dt", { text: fields[i][0] }));
+        append(manifestFragment, el("dd", { text: String(value) }));
+      }
+      container.appendChild(manifestFragment);
+    });
   }
 
   function renderUrl(id, value) {
     byId(id).textContent = value || "Unavailable";
   }
 
-  function renderTools(tools) {
-    var container = byId("detail-tools");
-    clear(container);
-    var list = Array.isArray(tools) ? tools : [];
-    if (list.length === 0) {
-      append(container, el("p", { class: "muted", text: "No tools reported." }));
-      return;
+  function schemaValue(schema) {
+    var pretty = "{}";
+    try {
+      pretty = JSON.stringify(schema, null, 2);
+    } catch (err) {
+      pretty = "{}";
     }
-    for (var i = 0; i < list.length; i += 1) {
-      var tool = list[i] || {};
-      var schema = tool.input_schema === undefined ? {} : tool.input_schema;
-      var pretty = "{}";
-      try {
-        pretty = JSON.stringify(schema, null, 2);
-      } catch (err) {
-        pretty = "{}";
+    return pretty;
+  }
+
+  // Schemas are often the largest part of a plugin detail payload. Keep each
+  // schema collapsed and only build its <pre> JSON text when it is opened.
+  function toolSchemaNode(schema) {
+    var details = el("details", { class: "tool-schema" });
+    details.appendChild(el("summary", { text: "Input schema" }));
+    var built = false;
+    details.addEventListener("toggle", function () {
+      if (!details.open || built) {
+        return;
       }
-      append(
-        container,
-        el("div", { class: "tool" }, [
-          el("h4", { text: tool.name || "unnamed" }),
-          el("p", { text: tool.description || "No description." }),
-          el("pre", { text: pretty }),
-        ])
-      );
-    }
+      built = true;
+      details.appendChild(el("pre", { text: schemaValue(schema) }));
+    });
+    return details;
+  }
+
+  function toolNode(tool) {
+    var item = tool || {};
+    var schema = item.input_schema === undefined ? {} : item.input_schema;
+    return el("div", { class: "tool" }, [
+      el("h4", { text: item.name || "unnamed" }),
+      el("p", { text: item.description || "No description." }),
+      toolSchemaNode(schema),
+    ]);
+  }
+
+  function renderTools(tools) {
+    var list = Array.isArray(tools) ? tools : [];
+    cachedRender("tools", list, function () {
+      var container = byId("detail-tools");
+      clear(container);
+      if (list.length === 0) {
+        append(container, el("p", { class: "muted", text: "No tools reported." }));
+        return;
+      }
+      var toolsFragment = fragment();
+      for (var i = 0; i < list.length; i += 1) {
+        toolsFragment.appendChild(toolNode(list[i]));
+      }
+      container.appendChild(toolsFragment);
+    });
   }
 
   function renderStringList(id, values, emptyText) {
-    var container = byId(id);
-    clear(container);
     var list = Array.isArray(values) ? values : [];
-    if (list.length === 0) {
-      append(container, el("li", { class: "muted", text: emptyText }));
-      return;
-    }
-    for (var i = 0; i < list.length; i += 1) {
-      append(container, el("li", { text: String(list[i]) }));
-    }
+    cachedRender("list:" + id, [emptyText, list], function () {
+      var container = byId(id);
+      clear(container);
+      if (list.length === 0) {
+        append(container, el("li", { class: "muted", text: emptyText }));
+        return;
+      }
+      var listFragment = fragment();
+      for (var i = 0; i < list.length; i += 1) {
+        append(listFragment, el("li", { text: String(list[i]) }));
+      }
+      container.appendChild(listFragment);
+    });
   }
 
   function renderLogs(logs) {
-    var container = byId("detail-logs");
-    clear(container);
     var list = Array.isArray(logs) ? logs : [];
-    if (list.length === 0) {
-      append(container, el("p", { class: "muted", text: "No logs." }));
-      return;
-    }
-    for (var i = 0; i < list.length; i += 1) {
-      var entry = list[i] || {};
-      append(
-        container,
-        el("div", { class: "log-row" }, [
-          el("span", { class: "badge", text: String(entry.level || "info") }),
-          el("span", { class: "log-time", text: String(entry.timestamp || "") }),
-          el("span", { class: "log-message", text: String(entry.message || "") }),
-        ])
-      );
-    }
+    cachedRender("logs", list, function () {
+      var container = byId("detail-logs");
+      clear(container);
+      if (list.length === 0) {
+        append(container, el("p", { class: "muted", text: "No logs." }));
+        return;
+      }
+      var logsFragment = fragment();
+      for (var i = 0; i < list.length; i += 1) {
+        var entry = list[i] || {};
+        append(
+          logsFragment,
+          el("div", { class: "log-row" }, [
+            el("span", { class: "badge", text: String(entry.level || "info") }),
+            el("span", { class: "log-time", text: String(entry.timestamp || "") }),
+            el("span", { class: "log-message", text: String(entry.message || "") }),
+          ])
+        );
+      }
+      container.appendChild(logsFragment);
+    });
   }
 
-  function renderAccounts(accounts) {
+  function renderAccounts(accounts, emptyText) {
     var container = byId("detail-accounts");
     if (!container) {
       return;
     }
-    clear(container);
     var list = Array.isArray(accounts) ? accounts : [];
-    if (list.length === 0) {
-      append(container, el("p", { class: "muted", text: "No accounts." }));
-      return;
-    }
-    for (var i = 0; i < list.length; i += 1) {
-      (function (account) {
-        var id = String(account.id || account.account_id || "default");
-        var keys = Array.isArray(account.secret_names)
-          ? account.secret_names
-          : [];
-        var note = account.note ? " — " + account.note : "";
-        var actions = [];
-        actions.push(
-          el("button", {
-            type: "button",
-            class: "secondary",
-            text: "Edit",
-            on: { click: function () { openAccountDialog(account); } },
-          })
+    cachedRender("accounts", list, function () {
+      clear(container);
+      if (list.length === 0) {
+        append(
+          container,
+          el("p", { class: "muted", text: emptyText || "No accounts." })
         );
-        actions.push(
-          el("button", {
-            type: "button",
-            text: "Connect",
-            on: {
-              click: function () {
-                connectRequestedAccount = id;
-                openConnectDialog();
-              },
-            },
-          })
-        );
-        actions.push(
-          el("button", {
-            type: "button",
-            class: "secondary",
-            text: "Disconnect",
-            on: { click: function () { doAccountDisconnect(id); } },
-          })
-        );
-        if (id !== "default") {
+        return;
+      }
+      var accountsFragment = fragment();
+      for (var i = 0; i < list.length; i += 1) {
+        (function (account) {
+          var id = String(account.id || account.account_id || "default");
+          var keys = Array.isArray(account.secret_names)
+            ? account.secret_names
+            : [];
+          var note = account.note ? " — " + account.note : "";
+          var actions = [];
           actions.push(
             el("button", {
               type: "button",
-              class: "danger",
-              text: "Delete",
-              on: { click: function () { doAccountDelete(id); } },
+              class: "secondary",
+              text: "Edit",
+              on: { click: function () { openAccountDialog(account); } },
             })
           );
-        }
-        append(
-          container,
-          el("div", { class: "account-row" }, [
-            el("div", {}, [
-              el("strong", { text: account.label || id }),
-              el("span", { class: "muted", text: " (" + id + ")" + note }),
-              el("div", { class: "muted", text: "Status: " + statusLabel(account.status) }),
-              el(
-                "div",
-                {
-                  class: "muted",
-                  text:
-                    "Credential keys: " +
-                    (keys.length ? keys.join(", ") : "none"),
-                }
-              ),
-            ]),
-            el("div", { class: "action-row" }, actions),
-          ])
-        );
-      })(list[i]);
-    }
+          actions.push(
+            el("button", {
+              type: "button",
+              text: "Connect",
+              on: {
+                click: function () {
+                  connectRequestedAccount = id;
+                  openConnectDialog();
+                },
+              },
+            })
+          );
+          actions.push(
+            el("button", {
+              type: "button",
+              class: "secondary",
+              text: "Disconnect",
+              on: { click: function () { doAccountDisconnect(id); } },
+            })
+          );
+          if (id !== "default") {
+            actions.push(
+              el("button", {
+                type: "button",
+                class: "danger",
+                text: "Delete",
+                on: { click: function () { doAccountDelete(id); } },
+              })
+            );
+          }
+          append(
+            accountsFragment,
+            el("div", { class: "account-row" }, [
+              el("div", { class: "account-info" }, [
+                el("div", { class: "account-identity" }, [
+                  el("strong", { text: account.label || id }),
+                  el("span", { class: "muted", text: " (" + id + ")" + note }),
+                ]),
+                el("div", { class: "account-meta muted" }, [
+                  el("span", { text: "Status: " + statusLabel(account.status) }),
+                  el("span", {
+                    text:
+                      "Credential keys: " +
+                      (keys.length ? keys.join(", ") : "none"),
+                  }),
+                ]),
+              ]),
+              el("div", { class: "action-row account-actions" }, actions),
+            ])
+          );
+        })(list[i]);
+      }
+      container.appendChild(accountsFragment);
+    });
   }
 
   function openAccountDialog(account) {
@@ -781,6 +871,7 @@
     // Bind the visible dialog to the route's slug immediately so a stale,
     // still-visible detail can never be acted on for a different plugin.
     lastDetail = null;
+    resetDetailCache();
     byId("detail-title").textContent = slug;
     byId("detail-slug").textContent = slug;
     byId("detail-status").textContent = "Loading";
@@ -806,6 +897,7 @@
     renderUrl("detail-endpoint", "");
     renderUrl("detail-callback", "");
     renderTools([]);
+    renderAccounts([], "Loading accounts…");
     renderStringList("detail-secrets", [], "Loading");
     renderStringList("detail-warnings", [], "Loading");
     renderLogs([]);
@@ -817,6 +909,8 @@
       signIn.hidden = true;
       signIn.disabled = true;
     }
+    // Do not cache the loading placeholders: the real detail must always render.
+    resetDetailCache();
   }
 
   function showDialog(id) {
@@ -1530,9 +1624,11 @@
       append(container, el("p", { class: "muted", text: "No plugins installed." }));
       return;
     }
+    var backupFragment = fragment();
     for (i = 0; i < slugs.length; i += 1) {
-      append(container, backupRow(slugs[i]));
+      append(backupFragment, backupRow(slugs[i]));
     }
+    container.appendChild(backupFragment);
   }
 
   function setBackupSelection(checked) {
@@ -1628,9 +1724,11 @@
         el("p", { class: "muted", text: "No plugins in this backup." })
       );
     } else {
+      var resultsFragment = fragment();
       for (var i = 0; i < results.length; i += 1) {
-        append(container, restoreResultRow(results[i] || {}));
+        append(resultsFragment, restoreResultRow(results[i] || {}));
       }
+      container.appendChild(resultsFragment);
     }
     byId("restore-results").hidden = false;
   }

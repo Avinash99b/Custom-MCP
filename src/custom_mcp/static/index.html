@@ -172,6 +172,14 @@
       <div class="dialog-body">
         <p class="detail-error error" id="detail-error" role="alert" hidden></p>
 
+        <section class="detail-section accounts-section">
+          <div class="section-head accounts-head">
+            <h3>Accounts</h3>
+            <button id="detail-add-account" type="button" class="secondary">Add account</button>
+          </div>
+          <div id="detail-accounts" class="accounts"></div>
+        </section>
+
         <dl class="facts">
           <dt>Status</dt>
           <dd id="detail-status"></dd>
@@ -224,13 +232,6 @@
           <div id="detail-tools" class="tools"></div>
         </section>
 
-        <section class="detail-section">
-          <div class="action-row">
-            <h3>Accounts</h3>
-            <button id="detail-add-account" type="button" class="secondary">Add account</button>
-          </div>
-          <div id="detail-accounts" class="accounts"></div>
-        </section>
         <section class="detail-section">
           <h3>Credential key names (default account)</h3>
           <ul id="detail-secrets" class="plain-list"></ul>

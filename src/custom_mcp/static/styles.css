@@ -143,9 +143,8 @@ select {
   background: var(--surface-input);
   color: var(--text);
   transition:
-    border-color 140ms ease,
-    box-shadow 140ms ease,
-    background-color 140ms ease;
+    border-color 120ms ease,
+    background-color 120ms ease;
 }
 
 input::placeholder {
@@ -228,24 +227,18 @@ button {
   touch-action: manipulation;
   -webkit-tap-highlight-color: transparent;
   transition:
-    background-color 140ms ease,
-    border-color 140ms ease,
-    transform 80ms ease,
-    opacity 140ms ease;
+    background-color 120ms ease,
+    border-color 120ms ease,
+    opacity 120ms ease;
 }
 
 button:hover {
   background: var(--accent);
 }
 
-button:active {
-  transform: translateY(1px);
-}
-
 button:disabled {
   opacity: 0.55;
   cursor: not-allowed;
-  transform: none;
 }
 
 button.secondary {
@@ -403,10 +396,8 @@ body.dashboard {
     0.8rem
     max(1.25rem, env(safe-area-inset-left));
   border-bottom: 1px solid var(--border);
-  background: rgba(13, 20, 29, 0.92);
+  background: rgba(13, 20, 29, 0.97);
   box-shadow: var(--shadow-sm);
-  -webkit-backdrop-filter: blur(14px);
-  backdrop-filter: blur(14px);
 }
 
 .brand {
@@ -583,16 +574,13 @@ body.dashboard {
   border-radius: var(--radius-md);
   background: linear-gradient(180deg, var(--surface-strong), var(--surface));
   box-shadow: var(--shadow-sm);
-  transition:
-    border-color 160ms ease,
-    transform 160ms ease,
-    box-shadow 160ms ease;
+  content-visibility: auto;
+  contain-intrinsic-size: auto 14rem;
+  transition: border-color 120ms ease;
 }
 
 .plugin-card:hover {
   border-color: var(--border-strong);
-  box-shadow: var(--shadow-md);
-  transform: translateY(-1px);
 }
 
 .plugin-card h2 {
@@ -863,8 +851,9 @@ body.dashboard {
   border-radius: var(--radius-lg);
   background: var(--surface);
   color: var(--text);
-  box-shadow: var(--shadow-lg);
+  box-shadow: var(--shadow-md);
   overflow: hidden;
+  contain: layout style;
 }
 
 .dialog[open] {
@@ -873,9 +862,7 @@ body.dashboard {
 }
 
 .dialog::backdrop {
-  background: rgba(4, 8, 13, 0.72);
-  -webkit-backdrop-filter: blur(3px);
-  backdrop-filter: blur(3px);
+  background: rgba(4, 8, 13, 0.8);
 }
 
 .connect-dialog {
@@ -920,6 +907,7 @@ body.dashboard {
   padding: 1.25rem;
   overflow-y: auto;
   overscroll-behavior: contain;
+  contain: layout style;
   -webkit-overflow-scrolling: touch;
 }
 
@@ -934,6 +922,71 @@ body.dashboard {
 .detail-section {
   padding-top: 1rem;
   border-top: 1px solid var(--border);
+  contain: layout style;
+}
+
+.accounts-section {
+  padding-top: 0;
+  border-top: 0;
+}
+
+.accounts-head {
+  margin-bottom: 0.5rem;
+}
+
+.accounts {
+  display: flex;
+  flex-direction: column;
+  gap: 0.55rem;
+}
+
+.account-row {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  justify-content: space-between;
+  gap: 0.5rem 0.75rem;
+  min-width: 0;
+  padding: 0.65rem 0.75rem;
+  border: 1px solid var(--border);
+  border-radius: var(--radius-sm);
+  background: var(--bg-elevated);
+}
+
+.account-info {
+  display: flex;
+  flex-direction: column;
+  gap: 0.15rem;
+  flex: 1 1 14rem;
+  min-width: 0;
+}
+
+.account-identity {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: baseline;
+  gap: 0.15rem;
+  font-size: 0.9rem;
+  overflow-wrap: anywhere;
+}
+
+.account-meta {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 0.1rem 0.75rem;
+  font-size: 0.78rem;
+  overflow-wrap: anywhere;
+}
+
+.account-actions {
+  flex: 0 1 auto;
+  gap: 0.4rem;
+}
+
+.account-actions button {
+  min-height: 2.25rem;
+  padding: 0.4rem 0.7rem;
+  font-size: 0.8rem;
 }
 
 .detail-section h3,
@@ -1035,6 +1088,8 @@ body.dashboard {
   border: 1px solid var(--border);
   border-radius: var(--radius-sm);
   background: var(--bg-elevated);
+  content-visibility: auto;
+  contain-intrinsic-size: auto 5.5rem;
 }
 
 .tool h4 {
@@ -1043,9 +1098,31 @@ body.dashboard {
 }
 
 .tool p {
-  margin: 0 0 0.55rem;
+  margin: 0 0 0.35rem;
   color: var(--text-soft);
   font-size: 0.85rem;
+}
+
+.tool-schema {
+  min-width: 0;
+}
+
+.tool-schema summary {
+  width: fit-content;
+  padding: 0.2rem 0;
+  color: var(--accent);
+  font-size: 0.8rem;
+  font-weight: 600;
+  cursor: pointer;
+  user-select: none;
+}
+
+.tool-schema summary:hover {
+  color: var(--info);
+}
+
+.tool-schema pre {
+  margin-top: 0.45rem;
 }
 
 .tool pre {
@@ -1233,6 +1310,10 @@ body.dashboard {
   .settings-panel .action-row button,
   .detail-section .action-row button {
     flex: 1 1 auto;
+  }
+
+  .account-actions button {
+    min-height: 2.5rem;
   }
 
   .facts {

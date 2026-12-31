@@ -227,3 +227,37 @@ def test_connect_dialog_can_target_a_specific_account() -> None:
     assert "populateConnectAccountOptions" in source
     assert 'selectedAccountSelect.value' in source
     assert '/accounts/" +' in source or '"/accounts/"' in source
+
+
+def test_detail_accounts_are_above_tools_and_facts() -> None:
+    index = _read(INDEX_HTML)
+    accounts = index.index('id="detail-accounts"')
+    add_account = index.index('id="detail-add-account"')
+    facts = index.index('class="facts"')
+    tools = index.index('id="detail-tools"')
+    logs = index.index('id="detail-logs"')
+    error = index.index('id="detail-error"')
+    assert error < accounts < facts < tools < logs
+    assert error < add_account < tools
+
+
+def test_detail_rendering_is_batched_cached_and_lazy() -> None:
+    source = _read(APP_JS)
+    assert "createDocumentFragment" in source, "batch inserts with DocumentFragment"
+    assert "cachedRender" in source, "fingerprint detail sections to skip rebuilds"
+    assert 'el("details"' in source and 'el("summary"' in source
+    assert "toolSchemaNode" in source
+    assert "schemaValue" in source
+    # The pretty JSON schema text must only be built when the details element opens.
+    tools_match = re.search(r"(function toolSchemaNode\(.*?\n  \}\n)", source, re.S)
+    assert tools_match is not None, "missing toolSchemaNode"
+    body = tools_match.group(1)
+    assert "addEventListener(\"toggle\"" in body
+    assert "JSON.stringify" not in body, "schema JSON must be serialized lazily"
+
+
+def test_css_avoids_backdrop_blur_and_adds_containment() -> None:
+    styles = _read(STATIC_DIR / "styles.css")
+    assert "backdrop-filter" not in styles
+    assert "content-visibility" in styles
+    assert "contain-intrinsic-size" in styles
