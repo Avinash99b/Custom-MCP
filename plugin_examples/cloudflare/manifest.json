@@ -1,0 +1,11 @@
+{
+  "name": "cloudflare",
+  "display_name": "Cloudflare",
+  "description": "Cloudflare connector: token verification, accounts, zones, DNS records, cache purges, zone settings and Workers scripts using a Cloudflare API token.",
+  "version": "1.0.0",
+  "entry": "plugin:CloudflarePlugin",
+  "auth_modes": ["api_key"],
+  "min_core_version": "0.1.0",
+  "author": "Custom MCP",
+  "homepage": "https://developers.cloudflare.com/api/"
+}

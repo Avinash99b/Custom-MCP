@@ -362,7 +362,8 @@ examples live in `plugin_examples/`:
   issues, MRs, pipelines, files), [`pagerduty`](plugin_examples/pagerduty/README.md)
   (incidents, services, schedules, on-calls), [`asana`](plugin_examples/asana/README.md)
   (workspaces, projects, tasks, stories), [`airtable`](plugin_examples/airtable/README.md)
-  (bases, schema, records) and
+  (bases, schema, records), [`cloudflare`](plugin_examples/cloudflare/README.md)
+  (zones, DNS, cache, Workers) and
   [`northflank`](plugin_examples/northflank/README.md) (projects, services,
   deployments, builds, jobs, secrets).
 
