@@ -359,7 +359,8 @@ examples live in `plugin_examples/`:
   [`vercel`](plugin_examples/vercel/README.md) (projects, deployments, env,
   domains), [`sentry`](plugin_examples/sentry/README.md) (orgs, projects, issues,
   releases, alerts), [`gitlab`](plugin_examples/gitlab/README.md) (projects,
-  issues, MRs, pipelines, files) and
+  issues, MRs, pipelines, files), [`pagerduty`](plugin_examples/pagerduty/README.md)
+  (incidents, services, schedules, on-calls) and
   [`northflank`](plugin_examples/northflank/README.md) (projects, services,
   deployments, builds, jobs, secrets).
 

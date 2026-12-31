@@ -1,0 +1,11 @@
+{
+  "name": "pagerduty",
+  "display_name": "PagerDuty",
+  "description": "PagerDuty connector: incidents, services, users, schedules, on-calls, escalation policies and teams via the REST API v2.",
+  "version": "1.0.0",
+  "entry": "plugin:PagerDutyPlugin",
+  "auth_modes": ["api_key"],
+  "min_core_version": "0.1.0",
+  "author": "Custom MCP",
+  "homepage": "https://developer.pagerduty.com/api-reference/"
+}
