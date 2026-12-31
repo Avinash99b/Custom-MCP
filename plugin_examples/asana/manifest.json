@@ -1,0 +1,11 @@
+{
+  "name": "asana",
+  "display_name": "Asana",
+  "description": "Asana connector: workspaces, projects, tasks, stories/comments, users, teams and sections using an Asana Personal Access Token over the API v1.0.",
+  "version": "1.0.0",
+  "entry": "plugin:AsanaPlugin",
+  "auth_modes": ["api_key"],
+  "min_core_version": "0.1.0",
+  "author": "Custom MCP",
+  "homepage": "https://developers.asana.com/docs"
+}

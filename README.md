@@ -360,7 +360,8 @@ examples live in `plugin_examples/`:
   domains), [`sentry`](plugin_examples/sentry/README.md) (orgs, projects, issues,
   releases, alerts), [`gitlab`](plugin_examples/gitlab/README.md) (projects,
   issues, MRs, pipelines, files), [`pagerduty`](plugin_examples/pagerduty/README.md)
-  (incidents, services, schedules, on-calls) and
+  (incidents, services, schedules, on-calls), [`asana`](plugin_examples/asana/README.md)
+  (workspaces, projects, tasks, stories) and
   [`northflank`](plugin_examples/northflank/README.md) (projects, services,
   deployments, builds, jobs, secrets).
 
