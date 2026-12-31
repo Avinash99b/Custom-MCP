@@ -361,7 +361,8 @@ examples live in `plugin_examples/`:
   releases, alerts), [`gitlab`](plugin_examples/gitlab/README.md) (projects,
   issues, MRs, pipelines, files), [`pagerduty`](plugin_examples/pagerduty/README.md)
   (incidents, services, schedules, on-calls), [`asana`](plugin_examples/asana/README.md)
-  (workspaces, projects, tasks, stories) and
+  (workspaces, projects, tasks, stories), [`airtable`](plugin_examples/airtable/README.md)
+  (bases, schema, records) and
   [`northflank`](plugin_examples/northflank/README.md) (projects, services,
   deployments, builds, jobs, secrets).
 

@@ -1,0 +1,11 @@
+{
+  "name": "airtable",
+  "display_name": "Airtable",
+  "description": "Airtable connector: bases, base schema, and table records (list, get, create, update, delete; single and batch) using an Airtable Personal Access Token over the Web API v0.",
+  "version": "1.0.0",
+  "entry": "plugin:AirtablePlugin",
+  "auth_modes": ["api_key"],
+  "min_core_version": "0.1.0",
+  "author": "Custom MCP",
+  "homepage": "https://airtable.com/developers/web/api/introduction"
+}
