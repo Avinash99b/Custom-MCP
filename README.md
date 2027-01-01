@@ -363,7 +363,8 @@ examples live in `plugin_examples/`:
   (incidents, services, schedules, on-calls), [`asana`](plugin_examples/asana/README.md)
   (workspaces, projects, tasks, stories), [`airtable`](plugin_examples/airtable/README.md)
   (bases, schema, records), [`cloudflare`](plugin_examples/cloudflare/README.md)
-  (zones, DNS, cache, Workers) and
+  (zones, DNS, cache, Workers), [`mnemoverse`](plugin_examples/mnemoverse/README.md)
+  (persistent agent memory, graph, rooms, vault) and
   [`northflank`](plugin_examples/northflank/README.md) (projects, services,
   deployments, builds, jobs, secrets).
 

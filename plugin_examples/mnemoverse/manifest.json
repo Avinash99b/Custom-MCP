@@ -1,0 +1,11 @@
+{
+  "name": "mnemoverse",
+  "display_name": "Mnemoverse",
+  "description": "Mnemoverse connector: persistent cognitive memory for AI agents, including writes, reads, recent feed, feedback, stats, graph, history, rooms/invites, and value-free Vault secret discovery, using a tenant API key.",
+  "version": "1.0.0",
+  "entry": "plugin:MnemoversePlugin",
+  "auth_modes": ["api_key"],
+  "min_core_version": "0.1.0",
+  "author": "Custom MCP",
+  "homepage": "https://core.mnemoverse.com"
+}
