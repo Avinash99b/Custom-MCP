@@ -43,13 +43,17 @@ TOOL_CALLS: list[tuple[str, dict[str, Any]]] = [
     ("memory_graph", {"seeds": ["alpha"]}),
     ("memory_history", {"atom_id": UUID1}),
     ("memory_get_atom", {"atom_id": UUID1}),
+    ("memory_delete_atom", {"atom_id": UUID1}),
     ("memory_list_domains", {}),
+    ("memory_delete_domain", {"domain": "user:profile"}),
+    ("memory_reset", {}),
     ("memory_create_room", {"name": "Shared room"}),
     ("memory_list_rooms", {}),
     ("memory_invite_to_room", {"room_id": ROOM_ID}),
     ("memory_list_room_invites", {"room_id": ROOM_ID}),
     ("memory_join_room", {"code": INVITE_CODE}),
     ("vault_list", {}),
+    ("vault_retire_secret", {"alias": "db.password-1"}),
 ]
 
 ALL_TOOL_NAMES = {"whoami", *(name for name, _ in TOOL_CALLS)}
@@ -221,7 +225,7 @@ def test_auth_methods_is_api_key_only(example: Any) -> None:
 def test_tool_names_are_unique_valid_and_complete(example: Any) -> None:
     plugin, _, _, _ = _make_plugin(example)
     names = [tool.name for tool in plugin.list_tools()]
-    assert len(names) == 17
+    assert len(names) == 21
     assert len(names) == len(set(names))
     assert set(names) == ALL_TOOL_NAMES
     for name in names:
@@ -299,6 +303,26 @@ def test_tool_descriptions_mark_side_effects_and_invite_code(example: Any) -> No
     assert "never returns secret values" in vault_desc
 
 
+def test_destructive_deletion_tools_are_marked_destructive(example: Any) -> None:
+    plugin, _, _, _ = _make_plugin(example)
+    tools = {tool.name: tool for tool in plugin.list_tools()}
+    for name in (
+        "memory_delete_atom",
+        "memory_delete_domain",
+        "memory_reset",
+        "vault_retire_secret",
+    ):
+        assert "DESTRUCTIVE" in tools[name].description.upper()
+    atom_desc = tools["memory_delete_atom"].description.lower()
+    assert "irreversible" in atom_desc
+    assert "chain" in atom_desc
+    domain_desc = tools["memory_delete_domain"].description.lower()
+    assert "user%3aprofile" in domain_desc
+    assert "skipped_secrets" in domain_desc
+    retire_desc = tools["vault_retire_secret"].description.lower()
+    assert "never a secret" in retire_desc or "never returns secret values" in retire_desc
+
+
 def test_schema_validator_rejects_boundary_violations(example: Any) -> None:
     plugin, _, _, _ = _make_plugin(example)
     tools = {tool.name: tool for tool in plugin.list_tools()}
@@ -318,6 +342,15 @@ def test_schema_validator_rejects_boundary_violations(example: Any) -> None:
     assert not valid("memory_read", {"query": "q", "top_k": 501})
     assert not valid("memory_graph", {"seeds": ["a"] * 21})
     assert not valid("memory_get_atom", {"atom_id": "not-a-uuid"})
+    assert not valid("memory_delete_atom", {"atom_id": "not-a-uuid"})
+    assert not valid("memory_delete_domain", {})
+    assert not valid("memory_delete_domain", {"domain": ""})
+    assert not valid("memory_delete_domain", {"domain": "d" * 101})
+    assert not valid("memory_delete_domain", {"domain": "bad\ndomain"})
+    assert not valid("memory_reset", {"confirm": True})
+    assert not valid("vault_retire_secret", {"alias": "bad alias"})
+    assert not valid("vault_retire_secret", {"alias": "a" * 201})
+    assert not valid("vault_retire_secret", {"alias": ""})
     assert not valid("vault_list", {"include_retired": "yes"})
 
 
@@ -1055,6 +1088,225 @@ def test_vault_list_defaults_include_retired_omitted(
 
 
 # ---------------------------------------------------------------------------
+# Destructive deletion tools
+# ---------------------------------------------------------------------------
+
+
+def test_memory_delete_atom_deletes_by_uuid(
+    example: Any, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    plugin, _, _, _ = _make_plugin(example)
+    payload = {
+        "deleted": 1,
+        "history_destroyed": True,
+        "superseded_predecessors_left_hidden": [UUID2],
+    }
+    http = _install(monkeypatch, example, response=FakeResponse(200, payload))
+    result = plugin.invoke_tool("memory_delete_atom", {"atom_id": UUID1})
+    assert result.ok is True
+    assert result.result == payload
+    call = http.calls[0]
+    assert call["method"] == "DELETE"
+    assert call["url"] == f"{API_BASE}/memory/atoms/{UUID1}"
+    assert call["headers"]["X-Api-Key"] == API_KEY
+    assert call["json"] is None
+    assert 0 < call["timeout"] < 60
+    assert API_KEY not in json.dumps(result.result)
+
+
+def test_memory_delete_domain_encodes_colon_in_path(
+    example: Any, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    plugin, _, _, _ = _make_plugin(example)
+    payload = {
+        "deleted": 5,
+        "skipped_secrets": 2,
+        "superseded_predecessors_left_hidden_count": 1,
+    }
+    http = _install(monkeypatch, example, response=FakeResponse(200, payload))
+    result = plugin.invoke_tool("memory_delete_domain", {"domain": "user:profile"})
+    assert result.ok is True
+    assert result.result == payload
+    call = http.calls[0]
+    assert call["method"] == "DELETE"
+    assert call["url"] == f"{API_BASE}/memory/domain/user%3Aprofile"
+    assert call["headers"]["X-Api-Key"] == API_KEY
+    assert call["json"] is None
+    assert 0 < call["timeout"] < 60
+
+
+def test_memory_delete_domain_encodes_other_path_characters(
+    example: Any, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    plugin, _, _, _ = _make_plugin(example)
+    http = _install(
+        monkeypatch, example, response=FakeResponse(200, {"deleted": 0})
+    )
+    result = plugin.invoke_tool("memory_delete_domain", {"domain": "team/a b"})
+    assert result.ok is True
+    assert http.calls[0]["url"] == f"{API_BASE}/memory/domain/team%2Fa%20b"
+
+
+def test_memory_reset_deletes_everything(
+    example: Any, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    plugin, _, _, _ = _make_plugin(example)
+    payload = {"deleted": 12, "links_deleted": 4, "fingerprints_deleted": 2}
+    http = _install(monkeypatch, example, response=FakeResponse(200, payload))
+    result = plugin.invoke_tool("memory_reset", {})
+    assert result.ok is True
+    assert result.result == payload
+    call = http.calls[0]
+    assert call["method"] == "DELETE"
+    assert call["url"] == f"{API_BASE}/memory/reset"
+    assert call["headers"]["X-Api-Key"] == API_KEY
+    assert call["json"] is None
+    assert 0 < call["timeout"] < 60
+
+
+def test_memory_reset_disabled_403_is_auth_expired(
+    example: Any, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    plugin, _, _, _ = _make_plugin(example)
+    _install(
+        monkeypatch,
+        example,
+        response=FakeResponse(403, {"code": "RESET_DISABLED", "message": "disabled"}),
+    )
+    result = plugin.invoke_tool("memory_reset", {})
+    assert result.ok is False
+    assert result.error is not None
+    assert result.error.code == "auth_expired"
+    assert result.error.retryable is False
+
+
+def test_vault_retire_secret_returns_only_safe_metadata(
+    example: Any, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    plugin, _, _, _ = _make_plugin(example)
+    alias = "db.password_1-test"
+    payload = {
+        "alias": alias,
+        "atom_id": UUID1,
+        "retired_at": "2026-01-01T00:00:00Z",
+        "value": "SECRET_VALUE_MUST_NOT_LEAK",
+        "sealed_secret_b64": "SEALED_SECRET_MUST_NOT_LEAK",
+        "sealed_value": "ANOTHER_SECRET",
+    }
+    http = _install(monkeypatch, example, response=FakeResponse(200, payload))
+    result = plugin.invoke_tool("vault_retire_secret", {"alias": alias})
+    assert result.ok is True
+    assert result.result == {
+        "alias": alias,
+        "atom_id": UUID1,
+        "retired_at": "2026-01-01T00:00:00Z",
+    }
+    serialized = json.dumps(result.result)
+    assert "SECRET_VALUE_MUST_NOT_LEAK" not in serialized
+    assert "SEALED_SECRET_MUST_NOT_LEAK" not in serialized
+    assert "ANOTHER_SECRET" not in serialized
+    call = http.calls[0]
+    assert call["method"] == "DELETE"
+    assert call["url"] == f"{API_BASE}/vault/secrets/by-alias/{alias}"
+    assert call["headers"]["X-Api-Key"] == API_KEY
+    assert call["json"] is None
+    assert 0 < call["timeout"] < 60
+
+
+@pytest.mark.parametrize(
+    "bad_domain",
+    [
+        "",
+        "   ",
+        "d" * 101,
+        "bad\r\ndomain",
+        "bad\ndomain",
+        "bad\x00domain",
+        "bad\tdomain",
+        "bad\x7fdomain",
+    ],
+)
+def test_memory_delete_domain_rejects_invalid_domains_without_http(
+    example: Any, monkeypatch: pytest.MonkeyPatch, bad_domain: str
+) -> None:
+    plugin, _, _, _ = _make_plugin(example)
+    http = _install(monkeypatch, example, response=FakeResponse(200, {}))
+    result = plugin.invoke_tool("memory_delete_domain", {"domain": bad_domain})
+    assert result.ok is False
+    assert result.error is not None
+    assert result.error.code == "invalid_arguments"
+    assert http.calls == []
+
+
+@pytest.mark.parametrize(
+    "bad_alias",
+    [
+        "",
+        "a" * 201,
+        "has space",
+        "bad/alias",
+        "bad:alias",
+        "bad\r\nalias",
+        "bad\x00alias",
+        "alias%20",
+    ],
+)
+def test_vault_retire_secret_rejects_invalid_alias_without_http(
+    example: Any, monkeypatch: pytest.MonkeyPatch, bad_alias: str
+) -> None:
+    plugin, _, _, _ = _make_plugin(example)
+    http = _install(monkeypatch, example, response=FakeResponse(200, {}))
+    result = plugin.invoke_tool("vault_retire_secret", {"alias": bad_alias})
+    assert result.ok is False
+    assert result.error is not None
+    assert result.error.code == "invalid_arguments"
+    assert http.calls == []
+
+
+@pytest.mark.parametrize(
+    ("name", "args"),
+    [
+        ("memory_delete_atom", {"atom_id": UUID1}),
+        ("memory_delete_domain", {"domain": "user:profile"}),
+        ("memory_reset", {}),
+        ("vault_retire_secret", {"alias": "db.password-1"}),
+    ],
+)
+def test_delete_tools_status_branches(
+    example: Any,
+    monkeypatch: pytest.MonkeyPatch,
+    name: str,
+    args: dict[str, Any],
+) -> None:
+    plugin, _, _, _ = _make_plugin(example)
+    for status_code, code, retryable in (
+        (401, "auth_expired", False),
+        (403, "auth_expired", False),
+        (404, "not_found", False),
+        (429, "rate_limited", True),
+        (500, "upstream_unavailable", True),
+    ):
+        http = _install(
+            monkeypatch,
+            example,
+            response=FakeResponse(
+                status_code,
+                {"code": "VALIDATION_ERROR", "message": "UPSTREAM_RAW_PROSE"},
+            ),
+        )
+        result = plugin.invoke_tool(name, args)
+        assert result.ok is False
+        assert result.error is not None
+        assert result.error.code == code
+        assert result.error.retryable is retryable
+        assert "UPSTREAM_RAW_PROSE" not in result.error.message
+        call = http.calls[0]
+        assert call["method"] == "DELETE"
+        assert call["headers"]["X-Api-Key"] == API_KEY
+        assert 0 < call["timeout"] < 60
+
+
+# ---------------------------------------------------------------------------
 # Error mapping across every non-whoami tool
 # ---------------------------------------------------------------------------
 
@@ -1213,6 +1465,10 @@ def test_invalid_args_container_returns_invalid_arguments(example: Any) -> None:
         ("memory_read", {"query": "q", "extra": True}),
         ("memory_graph", {"seeds": ["a"], "extra": True}),
         ("memory_get_atom", {"atom_id": UUID1, "extra": True}),
+        ("memory_delete_atom", {"atom_id": UUID1, "extra": True}),
+        ("memory_delete_domain", {"domain": "arc", "extra": True}),
+        ("memory_reset", {"force": True}),
+        ("vault_retire_secret", {"alias": "db", "extra": True}),
         ("vault_list", {"extra": True}),
     ],
 )
@@ -1242,6 +1498,9 @@ def test_extra_properties_rejected_without_http(
         ("memory_graph", {}),
         ("memory_history", {}),
         ("memory_get_atom", {}),
+        ("memory_delete_atom", {}),
+        ("memory_delete_domain", {}),
+        ("vault_retire_secret", {}),
         ("memory_create_room", {}),
         ("memory_invite_to_room", {}),
         ("memory_list_room_invites", {}),
@@ -1266,7 +1525,9 @@ def test_missing_required_arguments_rejected_without_http(
 @pytest.mark.parametrize(
     "bad_uuid", ["", "not-a-uuid", "550e8400-e29b-41d4-a716", "../etc/passwd", "1" * 36]
 )
-@pytest.mark.parametrize("tool", ["memory_get_atom", "memory_history"])
+@pytest.mark.parametrize(
+    "tool", ["memory_get_atom", "memory_history", "memory_delete_atom"]
+)
 def test_uuid_path_tools_reject_invalid_uuid(
     example: Any,
     monkeypatch: pytest.MonkeyPatch,
@@ -1552,6 +1813,11 @@ def test_author_validation_limits_fields_and_types(
         ("memory_invite_to_room", {"room_id": ROOM_ID, "max_uses": 0}),
         ("memory_invite_to_room", {"room_id": ROOM_ID, "max_uses": 1001}),
         ("memory_invite_to_room", {"room_id": ROOM_ID, "max_uses": True}),
+        ("memory_delete_domain", {"domain": "bad\r\ndomain"}),
+        ("memory_delete_domain", {"domain": "bad\x7fdomain"}),
+        ("vault_retire_secret", {"alias": "bad alias"}),
+        ("vault_retire_secret", {"alias": "bad:alias"}),
+        ("memory_reset", {"extra": True}),
         ("vault_list", {"include_retired": 1}),
     ],
 )

@@ -103,8 +103,10 @@ _SAFE_TOKEN_RE = re.compile(r"[A-Za-z0-9_.:-]{1,64}")
 _ISO_RE = re.compile(
     r"\d{4}-\d{2}-\d{2}[Tt]\d{2}:\d{2}:\d{2}(?:\.\d{1,9})?(?:[Zz]|[+-]\d{2}:\d{2})?"
 )
+_ALIAS_RE = re.compile(r"[A-Za-z0-9._-]{1,200}")
 
 _VAULT_METADATA_FIELDS = ("alias", "context", "created_at", "concepts", "retired_at")
+_VAULT_RETIRE_FIELDS = ("alias", "atom_id", "retired_at")
 
 
 class _Fail(Exception):
@@ -595,6 +597,26 @@ def _room_id_arg(args: dict[str, Any], key: str = "room_id") -> str:
     return value
 
 
+def _delete_domain_arg(args: dict[str, Any], key: str = "domain") -> str:
+    value = _req_str(args, key, min_len=1, max_len=100, strip_check=True)
+    if any(ord(char) < 0x20 or ord(char) == 0x7F for char in value):
+        raise _Fail(
+            _INVALID_ARGUMENTS,
+            f"'{key}' must not contain CR, LF or other control characters.",
+        )
+    return value
+
+
+def _alias_arg(args: dict[str, Any], key: str = "alias") -> str:
+    value = _req_str(args, key, min_len=1, max_len=200)
+    if _ALIAS_RE.fullmatch(value) is None:
+        raise _Fail(
+            _INVALID_ARGUMENTS,
+            f"'{key}' must match ^[A-Za-z0-9._-]{{1,200}}$.",
+        )
+    return value
+
+
 def _bound_output(payload: dict[str, Any]) -> dict[str, Any]:
     """Keep tool results bounded so one call cannot flood the caller."""
     text = repr(payload)
@@ -1053,9 +1075,41 @@ _TOOLS: tuple[_Tool, ...] = (
         ("atom_id",),
     ),
     _Tool(
+        "memory_delete_atom",
+        "DESTRUCTIVE: irreversible deletion of one memory atom by UUID. Deleting an "
+        "atom that sits in a supersession chain breaks chains and may leave "
+        "predecessors permanently hidden; the response reports what was broken. "
+        "Cannot be undone.",
+        lambda: {"atom_id": _uuid_prop("Atom UUID to delete.")},
+        ("atom_id",),
+    ),
+    _Tool(
         "memory_list_domains",
         "List the account's memory domains (domains holding only Vault secrets are "
         "omitted). Read-only.",
+        dict,
+    ),
+    _Tool(
+        "memory_delete_domain",
+        "DESTRUCTIVE: irreversibly bulk-delete every memory atom in one domain "
+        "(1-100 chars, path-percent-encoded so 'user:profile' becomes "
+        "'user%3Aprofile'). Vault secret atoms are skipped automatically and reported "
+        "as skipped_secrets. Cannot be undone.",
+        lambda: {
+            "domain": _s(
+                "Domain to wipe (1-100 chars; no CR/LF or other control characters).",
+                minLength=1,
+                maxLength=100,
+                pattern="^[^\\x00-\\x1f\\x7f]+$",
+            )
+        },
+        ("domain",),
+    ),
+    _Tool(
+        "memory_reset",
+        "DESTRUCTIVE: irreversibly wipe all memory atoms, association links and "
+        "episodic fingerprints for this account. May be disabled by the server with "
+        "403.",
         dict,
     ),
     _Tool(
@@ -1112,6 +1166,22 @@ _TOOLS: tuple[_Tool, ...] = (
         "List Vault secrets as value-free metadata only (alias, context, created_at, "
         "concepts, retired_at). Never returns secret values. Read-only.",
         lambda: {"include_retired": _b("Include retired secret history rows.")},
+    ),
+    _Tool(
+        "vault_retire_secret",
+        "DESTRUCTIVE: retire the active Vault secret with this alias, overwriting its "
+        "stored value immediately and freeing the alias; the row remains as "
+        "value-free history. Returns only alias/atom_id/retired_at, never a secret "
+        "value. Cannot be undone.",
+        lambda: {
+            "alias": _s(
+                "Active secret alias (1-200 chars; letters, digits, '.', '_' or '-').",
+                minLength=1,
+                maxLength=200,
+                pattern="^[A-Za-z0-9._-]{1,200}$",
+            )
+        },
+        ("alias",),
     ),
 )
 
@@ -1315,6 +1385,15 @@ class MnemoversePlugin(MCPPlugin):
 
     def _post_dict(self, path: str, body: Any) -> dict[str, Any]:
         decoded = self._post_json(path, body)
+        if not isinstance(decoded, dict):
+            raise _Fail(
+                _UPSTREAM_UNAVAILABLE, "Mnemoverse returned an invalid response.", True
+            )
+        return decoded
+
+    def _delete_dict(self, path: str) -> dict[str, Any]:
+        response = self._send("DELETE", path)
+        decoded = _decode_json(response)
         if not isinstance(decoded, dict):
             raise _Fail(
                 _UPSTREAM_UNAVAILABLE, "Mnemoverse returned an invalid response.", True
@@ -1618,6 +1697,10 @@ class MnemoversePlugin(MCPPlugin):
         atom_id = _uuid_arg(args, "atom_id")
         return self._read_dict(f"/memory/atoms/{_seg(atom_id)}")
 
+    def _tool_memory_delete_atom(self, args: dict[str, Any]) -> dict[str, Any]:
+        atom_id = _uuid_arg(args, "atom_id")
+        return self._delete_dict(f"/memory/atoms/{_seg(atom_id)}")
+
     def _tool_memory_list_domains(self, args: dict[str, Any]) -> dict[str, Any]:
         payload = self._read_json("/memory/domains")
         if isinstance(payload, dict):
@@ -1627,6 +1710,13 @@ class MnemoversePlugin(MCPPlugin):
         raise _Fail(
             _UPSTREAM_UNAVAILABLE, "Mnemoverse returned an invalid response.", True
         )
+
+    def _tool_memory_delete_domain(self, args: dict[str, Any]) -> dict[str, Any]:
+        domain_value = _delete_domain_arg(args, "domain")
+        return self._delete_dict(f"/memory/domain/{_seg(domain_value)}")
+
+    def _tool_memory_reset(self, args: dict[str, Any]) -> dict[str, Any]:
+        return self._delete_dict("/memory/reset")
 
     def _tool_memory_create_room(self, args: dict[str, Any]) -> dict[str, Any]:
         name = _req_str(args, "name", min_len=1, max_len=200, strip_check=True)
@@ -1712,3 +1802,14 @@ class MnemoversePlugin(MCPPlugin):
                         item[field] = value
             safe.append(item)
         return {"secrets": safe, "count": len(safe)}
+
+    def _tool_vault_retire_secret(self, args: dict[str, Any]) -> dict[str, Any]:
+        alias = _alias_arg(args, "alias")
+        payload = self._delete_dict(f"/vault/secrets/by-alias/{_seg(alias)}")
+        safe: dict[str, Any] = {}
+        for field in _VAULT_RETIRE_FIELDS:
+            if field in payload:
+                value = payload[field]
+                if value is None or isinstance(value, str):
+                    safe[field] = value
+        return safe

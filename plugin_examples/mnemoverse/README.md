@@ -3,7 +3,7 @@
 Custom MCP plugin for **Mnemoverse** (persistent memory layer for AI agents)
 using a tenant **API key** (auth mode `api_key`). It sends the key on every
 upstream request as the `X-Api-Key: <key>` header (Mnemoverse's recommended
-header) and exposes 17 tools.
+header) and exposes 21 tools.
 
 Create a key in Mnemoverse (`mk_live_...`) and connect with
 `{"mode":"api_key","credentials":{"api_key":"<key>"}}`. The key is validated to
@@ -21,6 +21,7 @@ on every call.
 | Account | `whoami` |
 | Memory | `memory_write`, `memory_write_batch`, `memory_read`, `memory_list_recent`, `memory_feedback`, `memory_stats` |
 | Graph / history | `memory_graph`, `memory_history`, `memory_get_atom`, `memory_list_domains` |
+| Deletion (DESTRUCTIVE) | `memory_delete_atom`, `memory_delete_domain`, `memory_reset`, `vault_retire_secret` |
 | Rooms | `memory_create_room`, `memory_list_rooms`, `memory_invite_to_room`, `memory_list_room_invites`, `memory_join_room` |
 | Vault | `vault_list` |
 
@@ -30,6 +31,24 @@ updates valence and association weights; `memory_create_room`,
 `memory_list_recent`, `memory_stats`, `memory_graph`, `memory_history`,
 `memory_get_atom`, `memory_list_domains`, `memory_list_room_invites` and
 `vault_list` are read-only.
+
+**DESTRUCTIVE tools** are irreversible and should be called only with explicit
+intent:
+
+- `memory_delete_atom` deletes one atom by UUID. Deleting an atom that sits in a
+  supersession chain breaks the chain and may leave predecessors permanently
+  hidden; the response reports what was broken.
+- `memory_delete_domain` bulk-wipes all memory atoms in one domain (1-100 chars,
+  non-empty, no CR/LF or other control characters). The domain is
+  percent-encoded as a path segment, so `user:profile` is sent as
+  `/memory/domain/user%3Aprofile`. Vault secret atoms are skipped automatically
+  and reported as `skipped_secrets`.
+- `memory_reset` takes no arguments and wipes all atoms, association links and
+  episodic fingerprints for the account. The server may disable it with 403.
+- `vault_retire_secret` retires the active secret for an alias matching
+  `^[A-Za-z0-9._-]{1,200}$`, overwriting its stored value immediately and
+  freeing the alias while keeping a value-free history row. It returns only
+  `alias`, `atom_id`, and `retired_at`, never a secret value.
 
 Key argument bounds:
 
@@ -66,6 +85,14 @@ Key argument bounds:
 - `vault_list`: optional `include_retired` boolean. Returns only value-free
   metadata (`alias`, `context`, `created_at`, `concepts`, `retired_at`); any
   other upstream field is stripped, so secret values can never leak.
+- `memory_delete_atom`: UUID `atom_id` validated and percent-encoded in the
+  path; returns the upstream delete result.
+- `memory_delete_domain`: `domain` 1-100 chars, non-empty, rejects CR/LF and all
+  ASCII control characters, and is percent-encoded with `quote(domain, safe="")`.
+- `memory_reset`: no arguments.
+- `vault_retire_secret`: `alias` required, matching
+  `^[A-Za-z0-9._-]{1,200}$`, validated and percent-encoded in the path; the
+  response is filtered to value-free fields.
 
 ## Stored keys
 
@@ -91,9 +118,10 @@ instance or module globals; the key is read from `ctx.secrets` on each call.
   `upstream_unavailable` (retryable), 400/409/422/other 4xx -> `upstream_error`
   (non-retryable). Upstream error prose is never echoed; only a validated
   machine-readable error code (such as `VALIDATION_ERROR`) may be included.
-- Arguments are validated before any network call. UUIDs and room ids are
-  validated and percent-encoded with `quote(value, safe="")`; header values are
-  rejected if they contain CR/LF. Results are bounded (~150k chars).
+- Arguments are validated before any network call. UUIDs, room ids, room
+  domains and Vault aliases are validated and percent-encoded with
+  `quote(value, safe="")`; header values are rejected if they contain CR/LF.
+  Results are bounded (~150k chars).
 - `whoami` reports auth mode, `credential_present`, live `connected` state and
   `base_url`; it never returns the key.
 
