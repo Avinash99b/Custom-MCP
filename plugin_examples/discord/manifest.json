@@ -1,0 +1,11 @@
+{
+  "name": "discord",
+  "display_name": "Discord",
+  "description": "Discord connector: bot identity, guilds, channels, members, roles and messages, plus sending, editing, deleting messages and adding reactions with a bot token.",
+  "version": "1.0.0",
+  "entry": "plugin:DiscordPlugin",
+  "auth_modes": ["api_key"],
+  "min_core_version": "0.1.0",
+  "author": "Custom MCP",
+  "homepage": "https://discord.com/developers/docs/intro"
+}

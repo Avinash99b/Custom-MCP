@@ -368,7 +368,9 @@ examples live in `plugin_examples/`:
   [`spotify`](plugin_examples/spotify/README.md) (OAuth PKCE: search, playlists,
   library, playback), [`hubspot`](plugin_examples/hubspot/README.md) (contacts,
   companies, deals, pipelines, owners), [`clickup`](plugin_examples/clickup/README.md)
-  (spaces, folders, lists, tasks, comments) and
+  (spaces, folders, lists, tasks, comments),
+  [`discord`](plugin_examples/discord/README.md) (guilds, channels, members,
+  messages, reactions) and
   [`northflank`](plugin_examples/northflank/README.md) (projects, services,
   deployments, builds, jobs, secrets).
 
