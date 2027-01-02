@@ -1,0 +1,11 @@
+{
+  "name": "jira",
+  "display_name": "Jira",
+  "description": "Jira Cloud connector: search and manage issues, comments, projects, transitions, boards and sprints using a combined site URL, email and API token credential over the Jira REST API v3 and Agile API.",
+  "version": "1.0.0",
+  "entry": "plugin:JiraPlugin",
+  "auth_modes": ["api_key"],
+  "min_core_version": "0.1.0",
+  "author": "Custom MCP",
+  "homepage": "https://developer.atlassian.com/cloud/jira/platform/rest/v3/"
+}
