@@ -1,0 +1,10 @@
+{
+  "name": "curl",
+  "display_name": "HTTP / cURL",
+  "description": "Simple cURL-style HTTP requests (GET/POST/PUT/PATCH/DELETE/HEAD/OPTIONS) to arbitrary http(s) URLs with bounded responses.",
+  "version": "1.0.0",
+  "entry": "plugin:CurlPlugin",
+  "auth_modes": ["none"],
+  "min_core_version": "0.1.0",
+  "author": "Custom MCP"
+}

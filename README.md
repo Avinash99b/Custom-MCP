@@ -370,7 +370,8 @@ examples live in `plugin_examples/`:
   companies, deals, pipelines, owners), [`clickup`](plugin_examples/clickup/README.md)
   (spaces, folders, lists, tasks, comments),
   [`discord`](plugin_examples/discord/README.md) (guilds, channels, members,
-  messages, reactions) and
+  messages, reactions), [`curl`](plugin_examples/curl/README.md) (simple
+  bounded HTTP requests) and
   [`northflank`](plugin_examples/northflank/README.md) (projects, services,
   deployments, builds, jobs, secrets).
 
