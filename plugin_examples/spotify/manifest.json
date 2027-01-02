@@ -1,0 +1,11 @@
+{
+  "name": "spotify",
+  "display_name": "Spotify",
+  "description": "Spotify connector: OAuth 2.0 + PKCE sign-in, search and browse tracks/artists/albums/playlists, manage playlists and saved tracks, and control playback.",
+  "version": "1.0.0",
+  "entry": "plugin:SpotifyPlugin",
+  "auth_modes": ["oauth"],
+  "min_core_version": "0.1.0",
+  "author": "Custom MCP",
+  "homepage": "https://developer.spotify.com/documentation/web-api"
+}

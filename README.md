@@ -364,7 +364,9 @@ examples live in `plugin_examples/`:
   (workspaces, projects, tasks, stories), [`airtable`](plugin_examples/airtable/README.md)
   (bases, schema, records), [`cloudflare`](plugin_examples/cloudflare/README.md)
   (zones, DNS, cache, Workers), [`mnemoverse`](plugin_examples/mnemoverse/README.md)
-  (persistent agent memory, graph, rooms, vault) and
+  (persistent agent memory, graph, rooms, vault),
+  [`spotify`](plugin_examples/spotify/README.md) (OAuth PKCE: search, playlists,
+  library, playback) and
   [`northflank`](plugin_examples/northflank/README.md) (projects, services,
   deployments, builds, jobs, secrets).
 
