@@ -37,6 +37,11 @@
   var lastPlugins = [];
   var backupSelection = {};
   var detailCache = {};
+  var examplesSelection = {};
+  var lastExamples = null;
+  var examplesInstallBusy = false;
+  var repoSettingsToken = null;
+  var repoSettingsBusy = false;
 
   // Every asynchronous render gets a token; a response only renders when it is
   // still the newest request of its kind *and* (for plugin views) the route still
@@ -1776,6 +1781,740 @@
     }
   }
 
+  // --- navigation, examples and repository settings ----------------------
+
+  function sidebarIsOpen() {
+    var sidebar = byId("sidebar");
+    return !!(sidebar && sidebar.classList.contains("open"));
+  }
+
+  function setSidebarOpen(open) {
+    var sidebar = byId("sidebar");
+    if (!sidebar) {
+      return;
+    }
+    var backdrop = byId("sidebar-backdrop");
+    var toggle = byId("sidebar-toggle");
+    if (open) {
+      sidebar.classList.add("open");
+      if (backdrop) {
+        backdrop.hidden = false;
+      }
+      if (toggle) {
+        toggle.setAttribute("aria-expanded", "true");
+        toggle.setAttribute("aria-label", "Close navigation");
+      }
+    } else {
+      sidebar.classList.remove("open");
+      if (backdrop) {
+        backdrop.hidden = true;
+      }
+      if (toggle) {
+        toggle.setAttribute("aria-expanded", "false");
+        toggle.setAttribute("aria-label", "Open navigation");
+      }
+    }
+  }
+
+  function toggleSidebar() {
+    setSidebarOpen(!sidebarIsOpen());
+  }
+
+  function showView(name) {
+    var views = ["plugins", "examples", "settings"];
+    for (var i = 0; i < views.length; i += 1) {
+      var view = byId("view-" + views[i]);
+      if (view) {
+        view.hidden = views[i] !== name;
+      }
+    }
+    var navView = name === "examples" || name === "settings" ? name : "plugins";
+    var navIds = ["plugins", "examples", "settings"];
+    for (var j = 0; j < navIds.length; j += 1) {
+      var link = byId("nav-" + navIds[j]);
+      if (!link) {
+        continue;
+      }
+      if (navIds[j] === navView) {
+        link.classList.add("active");
+        link.setAttribute("aria-current", "page");
+      } else {
+        link.classList.remove("active");
+        link.setAttribute("aria-current", "false");
+      }
+    }
+  }
+
+  function selectedExampleSlugs() {
+    var slugs = [];
+    var keys = Object.keys(examplesSelection).sort();
+    for (var i = 0; i < keys.length; i += 1) {
+      if (examplesSelection[keys[i]]) {
+        slugs.push(keys[i]);
+      }
+    }
+    return slugs;
+  }
+
+  function updateExamplesAddButton() {
+    var button = byId("examples-add-selected");
+    if (!button) {
+      return;
+    }
+    button.disabled = examplesInstallBusy || selectedExampleSlugs().length === 0;
+  }
+
+  function exampleSelectable(example, replace) {
+    if (!example || example.valid === false) {
+      return false;
+    }
+    if (example.installed && !replace) {
+      return false;
+    }
+    return true;
+  }
+
+  function renderExampleWarnings(warnings) {
+    var container = byId("examples-warnings");
+    if (!container) {
+      return;
+    }
+    clear(container);
+    var list = Array.isArray(warnings) ? warnings : [];
+    if (list.length === 0) {
+      container.hidden = true;
+      return;
+    }
+    var items = fragment();
+    for (var i = 0; i < list.length; i += 1) {
+      append(items, el("li", { text: String(list[i]) }));
+    }
+    container.appendChild(el("ul", null, [items]));
+    container.hidden = false;
+  }
+
+  function renderExampleRow(example) {
+    var item = example || {};
+    var slug = String(item.slug || "");
+    var display = item.display_name || item.name || slug || "Unnamed example";
+    var valid = item.valid !== false;
+    var installed = !!item.installed;
+    var replace = !!(byId("examples-replace") && byId("examples-replace").checked);
+    var selectable = exampleSelectable(item, replace);
+
+    var checkbox = el("input", { type: "checkbox" });
+    checkbox.checked = !!(selectable && examplesSelection[slug]);
+    checkbox.disabled = !selectable;
+    checkbox.setAttribute("aria-label", "Select " + String(display));
+    checkbox.addEventListener("change", function () {
+      if (selectable && checkbox.checked) {
+        examplesSelection[slug] = true;
+      } else {
+        delete examplesSelection[slug];
+      }
+      updateExamplesAddButton();
+    });
+
+    var authModes = Array.isArray(item.auth_modes) ? item.auth_modes : [];
+    var files = Array.isArray(item.files) ? item.files : [];
+    var meta = [
+      el("span", {
+        text: "Auth: " + (authModes.length ? authModes.join(", ") : "none"),
+      }),
+      el("span", { text: "Files: " + String(files.length) }),
+    ];
+    if (installed) {
+      meta.push(
+        el("span", {
+          text:
+            "Installed" +
+            (item.installed_version ? " (v" + item.installed_version + ")" : ""),
+        })
+      );
+    }
+
+    var slugLine = slug;
+    if (item.version) {
+      slugLine += " · Version " + String(item.version);
+    }
+    var badgeClass = !valid
+      ? "status-error"
+      : installed
+        ? "status-connected"
+        : "status-not_connected";
+    var badgeText = !valid ? "Invalid" : installed ? "Installed" : "Available";
+    var selectText = !valid
+      ? "Unavailable"
+      : installed && !replace
+        ? "Installed"
+        : "Select";
+
+    var children = [
+      el("div", { class: "example-head" }, [
+        el("div", { class: "example-title-group" }, [
+          el("h3", { text: String(display) }),
+          el("p", { class: "muted", text: slugLine }),
+        ]),
+        el("div", { class: "example-actions" }, [
+          el("label", { class: "example-select" }, [
+            checkbox,
+            el("span", { class: "muted", text: selectText }),
+          ]),
+          el("span", { class: "badge " + badgeClass, text: badgeText }),
+        ]),
+      ]),
+      el("p", { text: item.description || "No description." }),
+      el("div", { class: "card-meta" }, meta),
+    ];
+    if (!valid) {
+      children.push(
+        el("p", {
+          class: "error",
+          text: item.error
+            ? String(item.error)
+            : "This example is not valid.",
+        })
+      );
+    }
+    if (installed && !replace) {
+      children.push(
+        el("p", {
+          class: "muted example-note",
+          text:
+            'Tick "Replace installed examples" to select this example again.',
+        })
+      );
+    }
+    return el(
+      "article",
+      { class: "example-card" + (valid ? "" : " example-invalid") },
+      children
+    );
+  }
+
+  function renderExamplesList() {
+    var container = byId("examples-list");
+    if (!container) {
+      return;
+    }
+    var data = lastExamples || {};
+    var examples = Array.isArray(data.examples) ? data.examples : [];
+    var replace = !!(byId("examples-replace") && byId("examples-replace").checked);
+    var selectableSlugs = {};
+    var i;
+    for (i = 0; i < examples.length; i += 1) {
+      var item = examples[i] || {};
+      var slug = String(item.slug || "");
+      if (slug && exampleSelectable(item, replace)) {
+        selectableSlugs[slug] = true;
+      }
+    }
+    var selectedKeys = Object.keys(examplesSelection);
+    for (i = 0; i < selectedKeys.length; i += 1) {
+      if (!selectableSlugs[selectedKeys[i]]) {
+        delete examplesSelection[selectedKeys[i]];
+      }
+    }
+
+    clear(container);
+    if (examples.length === 0) {
+      append(
+        container,
+        el("p", {
+          class: "empty-state",
+          text: "No plugin examples were found in this repository.",
+        })
+      );
+      updateExamplesAddButton();
+      return;
+    }
+    var listFragment = fragment();
+    for (i = 0; i < examples.length; i += 1) {
+      listFragment.appendChild(renderExampleRow(examples[i] || {}));
+    }
+    container.appendChild(listFragment);
+    updateExamplesAddButton();
+  }
+
+  function renderExamples(data) {
+    var info = data || {};
+    lastExamples = info;
+    var configured = !!info.configured;
+    var repoUrl = info.repo_url ? String(info.repo_url) : "";
+    var repoNode = byId("examples-repo-url");
+    if (repoNode) {
+      repoNode.textContent = configured && repoUrl ? repoUrl : "Not configured";
+    }
+    var branchNode = byId("examples-branch");
+    if (branchNode) {
+      branchNode.textContent =
+        configured && info.branch ? " · Branch: " + String(info.branch) : "";
+    }
+    renderExampleWarnings(info.warnings);
+
+    var empty = byId("examples-empty");
+    var toolbar = byId("examples-toolbar");
+    var list = byId("examples-list");
+    if (!configured) {
+      examplesSelection = {};
+      if (empty) {
+        empty.hidden = false;
+      }
+      if (toolbar) {
+        toolbar.hidden = true;
+      }
+      if (list) {
+        list.hidden = true;
+        clear(list);
+      }
+      var results = byId("examples-results");
+      if (results) {
+        results.hidden = true;
+      }
+      updateExamplesAddButton();
+      return;
+    }
+    if (empty) {
+      empty.hidden = true;
+    }
+    if (toolbar) {
+      toolbar.hidden = false;
+    }
+    if (list) {
+      list.hidden = false;
+    }
+    renderExamplesList();
+  }
+
+  function resetExamplesView() {
+    lastExamples = null;
+    examplesSelection = {};
+    var repoNode = byId("examples-repo-url");
+    if (repoNode) {
+      repoNode.textContent = "Loading…";
+    }
+    var branchNode = byId("examples-branch");
+    if (branchNode) {
+      branchNode.textContent = "";
+    }
+    renderExampleWarnings([]);
+    var empty = byId("examples-empty");
+    if (empty) {
+      empty.hidden = true;
+    }
+    var toolbar = byId("examples-toolbar");
+    if (toolbar) {
+      toolbar.hidden = true;
+    }
+    var replace = byId("examples-replace");
+    if (replace) {
+      replace.checked = false;
+    }
+    var results = byId("examples-results");
+    if (results) {
+      results.hidden = true;
+    }
+    var summary = byId("examples-results-summary");
+    if (summary) {
+      summary.textContent = "";
+    }
+    var resultList = byId("examples-result-list");
+    if (resultList) {
+      clear(resultList);
+    }
+    var list = byId("examples-list");
+    if (list) {
+      list.hidden = false;
+      clear(list);
+      append(list, el("p", { class: "muted", text: "Loading examples…" }));
+    }
+    updateExamplesAddButton();
+  }
+
+  async function loadExamples() {
+    var token = nextToken("examples");
+    try {
+      var data = await apiFetch("/api/examples");
+      if (!tokenIsCurrent("examples", token) || currentPath() !== "/examples") {
+        return;
+      }
+      clearError();
+      renderExamples(data);
+    } catch (err) {
+      if (!tokenIsCurrent("examples", token) || currentPath() !== "/examples") {
+        return;
+      }
+      lastExamples = null;
+      examplesSelection = {};
+      var empty = byId("examples-empty");
+      if (empty) {
+        empty.hidden = true;
+      }
+      var toolbar = byId("examples-toolbar");
+      if (toolbar) {
+        toolbar.hidden = true;
+      }
+      var list = byId("examples-list");
+      if (list) {
+        list.hidden = false;
+        clear(list);
+        append(
+          list,
+          el("p", {
+            class: "error",
+            text:
+              err && err.message
+                ? err.message
+                : "Could not load plugin examples.",
+          })
+        );
+      }
+      updateExamplesAddButton();
+      var message =
+        err && err.message
+          ? err.message
+          : "Could not load plugin examples.";
+      showError(message);
+      showToast(message, true);
+    }
+  }
+
+  async function handleExamplesRefresh() {
+    var previousLabel = setButtonBusy("examples-refresh", true, "Refreshing…");
+    try {
+      await loadExamples();
+    } finally {
+      clearButtonBusy("examples-refresh", previousLabel);
+    }
+  }
+
+  function onExamplesReplaceChange() {
+    renderExamplesList();
+    updateExamplesAddButton();
+  }
+
+  function exampleOutcomeLabel(outcome) {
+    if (outcome === "installed") {
+      return "Installed";
+    }
+    if (outcome === "replaced") {
+      return "Replaced";
+    }
+    if (outcome === "exists") {
+      return "Already installed";
+    }
+    if (outcome === "failed") {
+      return "Failed";
+    }
+    return String(outcome || "Unknown");
+  }
+
+  function exampleResultRow(result) {
+    var item = result || {};
+    var outcome = item.outcome || "unknown";
+    var children = [
+      el("span", {
+        class: "badge outcome-" + safeToken(outcome),
+        text: exampleOutcomeLabel(outcome),
+      }),
+      el("span", {
+        class: "result-slug",
+        text: String(item.slug || "unknown"),
+      }),
+    ];
+    if (item.message) {
+      children.push(
+        el("span", {
+          class: "result-detail",
+          text: String(item.message),
+        })
+      );
+    }
+    if (item.error) {
+      children.push(
+        el("span", {
+          class: "result-detail muted",
+          text: String(item.error),
+        })
+      );
+    } else if (item.detail) {
+      var detail = item.detail;
+      var detailText = "";
+      if (typeof detail === "object") {
+        var detailParts = [];
+        if (detail.slug) {
+          detailParts.push(String(detail.slug));
+        }
+        if (detail.version) {
+          detailParts.push("v" + String(detail.version));
+        }
+        if (detail.load_state) {
+          detailParts.push(String(detail.load_state));
+        }
+        detailText = detailParts.join(" · ");
+      } else {
+        detailText = String(detail);
+      }
+      if (detailText) {
+        children.push(
+          el("span", {
+            class: "result-detail muted",
+            text: detailText,
+          })
+        );
+      }
+    }
+    return el("div", { class: "result-row" }, children);
+  }
+
+  function renderExampleResults(data) {
+    var container = byId("examples-result-list");
+    var summaryNode = byId("examples-results-summary");
+    var results = data && Array.isArray(data.results) ? data.results : [];
+    var summary =
+      data && data.summary && typeof data.summary === "object"
+        ? data.summary
+        : null;
+    var counts = { installed: 0, replaced: 0, exists: 0, failed: 0 };
+    if (summary) {
+      counts.installed = Number(summary.installed) || 0;
+      counts.replaced = Number(summary.replaced) || 0;
+      counts.exists = Number(summary.exists) || 0;
+      counts.failed = Number(summary.failed) || 0;
+    } else {
+      for (var c = 0; c < results.length; c += 1) {
+        var outcome = results[c] && results[c].outcome;
+        if (outcome === "installed") {
+          counts.installed += 1;
+        } else if (outcome === "replaced") {
+          counts.replaced += 1;
+        } else if (outcome === "exists") {
+          counts.exists += 1;
+        } else if (outcome === "failed") {
+          counts.failed += 1;
+        }
+      }
+    }
+    if (summaryNode) {
+      summaryNode.textContent =
+        "Installed " +
+        counts.installed +
+        ", replaced " +
+        counts.replaced +
+        ", already installed " +
+        counts.exists +
+        ", failed " +
+        counts.failed +
+        ".";
+    }
+    if (container) {
+      clear(container);
+      if (results.length === 0) {
+        append(
+          container,
+          el("p", { class: "muted", text: "No results returned." })
+        );
+      } else {
+        var resultsFragment = fragment();
+        for (var i = 0; i < results.length; i += 1) {
+          resultsFragment.appendChild(exampleResultRow(results[i] || {}));
+        }
+        container.appendChild(resultsFragment);
+      }
+    }
+    var resultsSection = byId("examples-results");
+    if (resultsSection) {
+      resultsSection.hidden = false;
+    }
+  }
+
+  async function addSelectedExamples() {
+    if (examplesInstallBusy || currentPath() !== "/examples") {
+      return;
+    }
+    var slugs = selectedExampleSlugs();
+    if (slugs.length === 0) {
+      showToast("Select at least one example to add.", true);
+      return;
+    }
+    var replace = !!(
+      byId("examples-replace") && byId("examples-replace").checked
+    );
+    var token = nextToken("examplesInstall");
+    examplesInstallBusy = true;
+    var button = byId("examples-add-selected");
+    var previousLabel = button ? button.textContent : null;
+    if (button) {
+      button.disabled = true;
+      button.setAttribute("aria-busy", "true");
+      button.textContent = "Adding…";
+    }
+    try {
+      var data = await apiFetch("/api/examples/install", {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({ slugs: slugs, replace: replace }),
+      });
+      if (!tokenIsCurrent("examplesInstall", token) || currentPath() !== "/examples") {
+        return;
+      }
+      examplesSelection = {};
+      renderExampleResults(data);
+      renderExamplesList();
+      showToast("Plugin examples processed.");
+      await loadSummaries();
+      if (!tokenIsCurrent("examplesInstall", token) || currentPath() !== "/examples") {
+        return;
+      }
+      await loadExamples();
+    } catch (err) {
+      if (tokenIsCurrent("examplesInstall", token) && currentPath() === "/examples") {
+        reportActionError(err);
+      }
+    } finally {
+      examplesInstallBusy = false;
+      if (button) {
+        button.setAttribute("aria-busy", "false");
+        if (typeof previousLabel === "string") {
+          button.textContent = previousLabel;
+        }
+      }
+      updateExamplesAddButton();
+    }
+  }
+
+  function normalizeRepoUrlInput(raw) {
+    var value = String(raw || "").trim();
+    if (!value) {
+      return "";
+    }
+    if (/^[a-z][a-z0-9+.-]*:\/\//i.test(value)) {
+      return value;
+    }
+    return "https" + "://" + value;
+  }
+
+  async function openRepoSettingsDialog() {
+    var dialog = byId("repo-settings-dialog");
+    if (!dialog) {
+      return;
+    }
+    var token = nextToken("repoSettings");
+    repoSettingsToken = token;
+    var input = byId("repo-url");
+    var errorNode = byId("repo-settings-error");
+    var save = byId("repo-settings-save");
+    if (input) {
+      input.value = "";
+      input.disabled = true;
+    }
+    if (errorNode) {
+      errorNode.textContent = "";
+      errorNode.hidden = true;
+    }
+    if (save) {
+      save.disabled = true;
+      save.setAttribute("aria-busy", "true");
+    }
+    showDialog("repo-settings-dialog");
+    try {
+      var data = await apiFetch("/api/examples/settings");
+      if (!tokenIsCurrent("repoSettings", token) || !dialog.open) {
+        return;
+      }
+      if (input) {
+        input.value = data && data.repo_url ? String(data.repo_url) : "";
+      }
+    } catch (err) {
+      if (!tokenIsCurrent("repoSettings", token) || !dialog.open) {
+        return;
+      }
+      if (errorNode) {
+        errorNode.textContent =
+          err && err.message
+            ? err.message
+            : "Could not load repository settings.";
+        errorNode.hidden = false;
+      }
+    } finally {
+      if (tokenIsCurrent("repoSettings", token)) {
+        if (input) {
+          input.disabled = false;
+        }
+        if (save) {
+          save.disabled = false;
+          save.setAttribute("aria-busy", "false");
+        }
+      }
+    }
+  }
+
+  async function submitRepoSettings(event) {
+    event.preventDefault();
+    if (repoSettingsBusy) {
+      return;
+    }
+    var token = repoSettingsToken;
+    if (token === null || !tokenIsCurrent("repoSettings", token)) {
+      return;
+    }
+    var errorNode = byId("repo-settings-error");
+    if (errorNode) {
+      errorNode.textContent = "";
+      errorNode.hidden = true;
+    }
+    var input = byId("repo-url");
+    var value = normalizeRepoUrlInput(input ? input.value : "");
+    var save = byId("repo-settings-save");
+    var previousLabel = save ? save.textContent : null;
+    repoSettingsBusy = true;
+    if (save) {
+      save.disabled = true;
+      save.setAttribute("aria-busy", "true");
+      save.textContent = "Saving…";
+    }
+    try {
+      var data = await apiFetch("/api/examples/settings", {
+        method: "PUT",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({ repo_url: value }),
+      });
+      if (!tokenIsCurrent("repoSettings", token)) {
+        return;
+      }
+      var dialog = byId("repo-settings-dialog");
+      if (dialog && dialog.open) {
+        closeDialog("repo-settings-dialog");
+      }
+      var saved = data && data.repo_url ? String(data.repo_url) : "";
+      showToast(
+        saved ? "Repository saved: " + saved : "Repository setting cleared."
+      );
+      if (currentPath() === "/examples") {
+        await loadExamples();
+      }
+    } catch (err) {
+      if (tokenIsCurrent("repoSettings", token)) {
+        if (errorNode) {
+          errorNode.textContent =
+            err && err.message
+              ? err.message
+              : "Could not save repository settings.";
+          errorNode.hidden = false;
+        }
+      }
+    } finally {
+      repoSettingsBusy = false;
+      if (tokenIsCurrent("repoSettings", token) && save) {
+        save.disabled = false;
+        save.setAttribute("aria-busy", "false");
+        if (typeof previousLabel === "string") {
+          save.textContent = previousLabel;
+        }
+      }
+    }
+  }
+
   // --- routing ------------------------------------------------------------
 
   function safeDecode(value) {
@@ -1820,11 +2559,15 @@
   }
 
   function route() {
-    // Invalidate any in-flight detail response and any open modals so a late
-    // reply or an old dialog can never act on the route the user is now on.
+    // Invalidate any in-flight detail/examples response and any open modals so
+    // a late reply or an old dialog can never act on the route the user is now
+    // on.
     nextToken("detail");
     nextToken("detailOpen");
+    nextToken("examples");
+    nextToken("examplesInstall");
     closeDialog("connect-dialog");
+    setSidebarOpen(false);
     var raw = window.location.hash || "#/";
     var withoutHash = raw.replace(/^#/, "");
     var parts = withoutHash.split("?");
@@ -1832,6 +2575,26 @@
     var query = parseQuery(parts[1] || "");
 
     if (path === "/" || path === "") {
+      showView("plugins");
+      currentSlug = null;
+      lastDetail = null;
+      closeDialog("detail-dialog");
+      loadSummaries();
+      return;
+    }
+
+    if (path === "/examples") {
+      showView("examples");
+      currentSlug = null;
+      lastDetail = null;
+      closeDialog("detail-dialog");
+      resetExamplesView();
+      loadExamples();
+      return;
+    }
+
+    if (path === "/settings") {
+      showView("settings");
       currentSlug = null;
       lastDetail = null;
       closeDialog("detail-dialog");
@@ -1841,6 +2604,7 @@
 
     var match = path.match(/^\/plugins\/([^/]+)$/);
     if (match) {
+      showView("plugins");
       var slug = safeDecode(match[1]);
       // Bind the visible detail and the action target to the route immediately,
       // before the fetch resolves.
@@ -1885,6 +2649,40 @@
     byId("logout").addEventListener("click", doLogout);
     byId("refresh-plugins").addEventListener("click", handleRefreshClick);
     byId("import-button").addEventListener("click", doImport);
+
+    byId("sidebar-toggle").addEventListener("click", toggleSidebar);
+    byId("sidebar-backdrop").addEventListener("click", function () {
+      setSidebarOpen(false);
+    });
+    var navIds = ["nav-plugins", "nav-examples", "nav-settings"];
+    for (var n = 0; n < navIds.length; n += 1) {
+      (function (id) {
+        var link = byId(id);
+        if (link) {
+          link.addEventListener("click", function () {
+            setSidebarOpen(false);
+          });
+        }
+      })(navIds[n]);
+    }
+
+    byId("examples-refresh").addEventListener("click", handleExamplesRefresh);
+    byId("examples-replace").addEventListener("change", onExamplesReplaceChange);
+    byId("examples-add-selected").addEventListener("click", addSelectedExamples);
+    byId("examples-open-settings").addEventListener(
+      "click",
+      openRepoSettingsDialog
+    );
+
+    byId("repo-settings-button").addEventListener(
+      "click",
+      openRepoSettingsDialog
+    );
+    byId("repo-settings-cancel").addEventListener("click", function () {
+      closeDialog("repo-settings-dialog");
+    });
+    byId("repo-settings-form").addEventListener("submit", submitRepoSettings);
+    closeOnBackdrop("repo-settings-dialog");
 
     byId("backup-download").addEventListener("click", doBackup);
     byId("backup-select-all").addEventListener("click", function () {
@@ -1946,16 +2744,22 @@
     byId("detail-dialog").addEventListener("close", function () {
       currentSlug = null;
       lastDetail = null;
-      if (currentPath() !== "/") {
+      if (/^\/plugins\//.test(currentPath())) {
         setHash("#/");
       }
     });
 
+    window.addEventListener("keydown", function (event) {
+      if (event && event.key === "Escape" && sidebarIsOpen()) {
+        setSidebarOpen(false);
+      }
+    });
     window.addEventListener("hashchange", route);
   }
 
   async function init() {
     bindEvents();
+    setSidebarOpen(false);
     var authenticated = await guardSession();
     if (!authenticated) {
       return;

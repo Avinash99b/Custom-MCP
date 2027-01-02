@@ -11,148 +11,245 @@
   <body class="dashboard">
     <a class="skip-link" href="#main-content">Skip to main content</a>
 
-    <header class="app-header" id="app-header">
-      <div class="brand">
-        <span class="brand-mark" aria-hidden="true">M</span>
-        <div class="brand-text">
-          <h1>Custom MCP</h1>
-          <p class="muted" id="session-status" role="status">Checking session&hellip;</p>
-        </div>
-      </div>
-      <nav class="header-actions" aria-label="Dashboard actions">
-        <button id="refresh-plugins" type="button" class="secondary">Refresh</button>
-        <button id="logout" type="button" class="secondary">Log out</button>
+    <div id="sidebar-backdrop" class="sidebar-backdrop" hidden></div>
+
+    <aside id="sidebar" class="sidebar" aria-label="Primary navigation">
+      <p class="sidebar-label">Navigation</p>
+      <nav class="sidebar-nav">
+        <a id="nav-plugins" class="nav-link active" href="#/" aria-current="page">Plugins</a>
+        <a id="nav-examples" class="nav-link" href="#/examples">Plugin Examples</a>
+        <a id="nav-settings" class="nav-link" href="#/settings">Settings</a>
       </nav>
-    </header>
+    </aside>
 
-    <main class="app-main" id="main-content">
-      <div id="error-banner" class="error-banner" role="alert" hidden></div>
-
-      <section class="counts" aria-label="Plugin status summary">
-        <div class="count count-total">
-          <span class="count-value" id="count-total">0</span>
-          <span class="count-label">Total</span>
-        </div>
-        <div class="count count-connected">
-          <span class="count-value" id="count-connected">0</span>
-          <span class="count-label">Connected</span>
-        </div>
-        <div class="count count-idle">
-          <span class="count-value" id="count-not-connected">0</span>
-          <span class="count-label">Not connected</span>
-        </div>
-        <div class="count count-problem">
-          <span class="count-value" id="count-problem">0</span>
-          <span class="count-label">Errors / expired</span>
-        </div>
-        <div class="count count-attention">
-          <span class="count-value" id="count-attention">0</span>
-          <span class="count-label">Attention</span>
-        </div>
-      </section>
-
-      <p id="attention" class="attention" role="status" hidden></p>
-
-      <section class="import-bar" aria-label="Import plugin">
-        <div class="field">
-          <label for="import-file">Plugin package (.zip)</label>
-          <input id="import-file" type="file" accept=".zip,application/zip" />
-          <p class="field-hint">Upload a plugin package to install it on this server.</p>
-        </div>
-        <button id="import-button" type="button">Import</button>
-      </section>
-
-      <section class="plugins-section" aria-labelledby="plugins-title">
-        <div class="section-header">
-          <div>
-            <h2 class="section-title" id="plugins-title">Plugins</h2>
-            <p class="section-hint muted">
-              Open a plugin to inspect its manifest, tools, logs, and connection.
-            </p>
+    <div class="app-shell">
+      <header class="app-header" id="app-header">
+        <div class="header-start">
+          <button
+            id="sidebar-toggle"
+            type="button"
+            class="secondary nav-toggle"
+            aria-label="Open navigation"
+            aria-controls="sidebar"
+            aria-expanded="false"
+          >
+            &#9776;
+          </button>
+          <div class="brand">
+            <span class="brand-mark" aria-hidden="true">M</span>
+            <div class="brand-text">
+              <h1>Custom MCP</h1>
+              <p class="muted" id="session-status" role="status">Checking session&hellip;</p>
+            </div>
           </div>
         </div>
-        <div id="plugin-grid" class="plugin-grid"></div>
-        <p id="empty-state" class="empty-state" hidden>
-          No plugins installed yet. Import a plugin package to get started.
-        </p>
-      </section>
+        <nav class="header-actions" aria-label="Dashboard actions">
+          <button id="refresh-plugins" type="button" class="secondary">Refresh</button>
+          <button id="logout" type="button" class="secondary">Log out</button>
+          <button
+            id="repo-settings-button"
+            type="button"
+            class="secondary icon-button"
+            aria-label="Repository settings"
+            title="Repository settings"
+          >
+            &#9881;
+          </button>
+        </nav>
+      </header>
 
-      <section
-        class="settings"
-        id="settings-section"
-        aria-labelledby="settings-title"
-      >
-        <h2 class="section-title" id="settings-title">Settings</h2>
+      <main class="app-main" id="main-content">
+        <div id="error-banner" class="error-banner" role="alert" hidden></div>
 
-        <div class="warning-banner" id="backup-warning" role="alert">
-          <strong>Treat every backup like a password.</strong>
-          A backup ZIP contains your plugins' stored credentials and the reserved
-          core secrets in plaintext. Store it somewhere safe and never share it.
-        </div>
+        <section id="view-plugins" class="view" aria-label="Plugins">
+          <section class="counts" aria-label="Plugin status summary">
+            <div class="count count-total">
+              <span class="count-value" id="count-total">0</span>
+              <span class="count-label">Total</span>
+            </div>
+            <div class="count count-connected">
+              <span class="count-value" id="count-connected">0</span>
+              <span class="count-label">Connected</span>
+            </div>
+            <div class="count count-idle">
+              <span class="count-value" id="count-not-connected">0</span>
+              <span class="count-label">Not connected</span>
+            </div>
+            <div class="count count-problem">
+              <span class="count-value" id="count-problem">0</span>
+              <span class="count-label">Errors / expired</span>
+            </div>
+            <div class="count count-attention">
+              <span class="count-value" id="count-attention">0</span>
+              <span class="count-label">Attention</span>
+            </div>
+          </section>
 
-        <div class="settings-grid">
-          <div class="settings-panel">
-            <h3>Backup</h3>
+          <p id="attention" class="attention" role="status" hidden></p>
+
+          <section class="import-bar" aria-label="Import plugin">
+            <div class="field">
+              <label for="import-file">Plugin package (.zip)</label>
+              <input id="import-file" type="file" accept=".zip,application/zip" />
+              <p class="field-hint">Upload a plugin package to install it on this server.</p>
+            </div>
+            <button id="import-button" type="button">Import</button>
+          </section>
+
+          <section class="plugins-section" aria-labelledby="plugins-title">
+            <div class="section-header">
+              <div>
+                <h2 class="section-title" id="plugins-title">Plugins</h2>
+                <p class="section-hint muted">
+                  Open a plugin to inspect its manifest, tools, logs, and connection.
+                </p>
+              </div>
+            </div>
+            <div id="plugin-grid" class="plugin-grid"></div>
+            <p id="empty-state" class="empty-state" hidden>
+              No plugins installed yet. Import a plugin package to get started.
+            </p>
+          </section>
+        </section>
+
+        <section
+          id="view-examples"
+          class="view examples-view"
+          aria-labelledby="examples-title"
+          hidden
+        >
+          <div class="section-header examples-header">
+            <div>
+              <h2 class="section-title" id="examples-title">Plugin Examples</h2>
+              <p class="section-hint muted">
+                Browse examples from the configured repository and add plugins to this
+                server.
+              </p>
+              <p class="examples-repo muted">
+                Repository: <code id="examples-repo-url">Not configured</code>
+                <span id="examples-branch"></span>
+              </p>
+            </div>
+            <div class="action-row examples-header-actions">
+              <button id="examples-refresh" type="button" class="secondary">Refresh</button>
+            </div>
+          </div>
+
+          <div id="examples-warnings" class="examples-warnings" role="status" hidden></div>
+
+          <div id="examples-empty" class="empty-state examples-empty" hidden>
+            <p>No plugin examples repository is configured.</p>
             <p class="muted">
-              Download every installed plugin, or tick the plugins to include. With
-              none ticked, the whole install is backed up.
+              Set a GitHub repository to browse and install plugin examples.
             </p>
-            <div
-              id="backup-plugins"
-              class="checkbox-list"
-              aria-label="Plugins to include in the backup"
-            ></div>
-            <div class="action-row">
-              <button id="backup-download" type="button">Download backup</button>
-              <button id="backup-select-all" type="button" class="secondary">
-                Select all
-              </button>
-              <button id="backup-select-none" type="button" class="secondary">
-                Clear selection
+            <div class="action-row examples-empty-actions">
+              <button id="examples-open-settings" type="button">
+                Configure repository
               </button>
             </div>
           </div>
 
-          <div class="settings-panel">
-            <h3>Restore</h3>
-            <div class="field">
-              <label for="restore-file">Backup ZIP (.zip)</label>
-              <input id="restore-file" type="file" accept=".zip,application/zip" />
-            </div>
-
-            <div class="field">
-              <label for="restore-mode">Mode</label>
-              <select id="restore-mode">
-                <option value="skip">Skip plugins that already exist</option>
-                <option value="replace">Replace plugins that already exist</option>
-              </select>
-            </div>
-
-            <div class="field">
-              <label for="restore-slugs">
-                Only these slugs (optional, comma-separated)
-              </label>
-              <input
-                id="restore-slugs"
-                type="text"
-                autocomplete="off"
-                placeholder="e.g. github-demo, linear-demo"
-              />
-            </div>
-
-            <div class="action-row">
-              <button id="restore-button" type="button">Restore</button>
-            </div>
+          <div id="examples-toolbar" class="examples-toolbar">
+            <label class="checkbox-row" for="examples-replace">
+              <input id="examples-replace" type="checkbox" />
+              <span>Replace installed examples</span>
+            </label>
+            <button id="examples-add-selected" type="button" disabled>Add selected</button>
           </div>
-        </div>
 
-        <div id="restore-results" class="restore-results" hidden>
-          <h3>Restore results</h3>
-          <p id="restore-summary" class="muted" role="status"></p>
-          <div id="restore-result-list" class="result-list"></div>
-        </div>
-      </section>
-    </main>
+          <div id="examples-list" class="examples-list"></div>
+
+          <section
+            id="examples-results"
+            class="examples-results"
+            aria-labelledby="examples-results-title"
+            hidden
+          >
+            <h3 id="examples-results-title">Install results</h3>
+            <p id="examples-results-summary" class="muted" role="status"></p>
+            <div id="examples-result-list" class="result-list"></div>
+          </section>
+        </section>
+
+        <section id="view-settings" class="view settings-view" aria-label="Settings" hidden>
+          <section
+            class="settings"
+            id="settings-section"
+            aria-labelledby="settings-title"
+          >
+            <h2 class="section-title" id="settings-title">Settings</h2>
+
+            <div class="warning-banner" id="backup-warning" role="alert">
+              <strong>Treat every backup like a password.</strong>
+              A backup ZIP contains your plugins' stored credentials and the reserved
+              core secrets in plaintext. Store it somewhere safe and never share it.
+            </div>
+
+            <div class="settings-grid">
+              <div class="settings-panel">
+                <h3>Backup</h3>
+                <p class="muted">
+                  Download every installed plugin, or tick the plugins to include. With
+                  none ticked, the whole install is backed up.
+                </p>
+                <div
+                  id="backup-plugins"
+                  class="checkbox-list"
+                  aria-label="Plugins to include in the backup"
+                ></div>
+                <div class="action-row">
+                  <button id="backup-download" type="button">Download backup</button>
+                  <button id="backup-select-all" type="button" class="secondary">
+                    Select all
+                  </button>
+                  <button id="backup-select-none" type="button" class="secondary">
+                    Clear selection
+                  </button>
+                </div>
+              </div>
+
+              <div class="settings-panel">
+                <h3>Restore</h3>
+                <div class="field">
+                  <label for="restore-file">Backup ZIP (.zip)</label>
+                  <input id="restore-file" type="file" accept=".zip,application/zip" />
+                </div>
+
+                <div class="field">
+                  <label for="restore-mode">Mode</label>
+                  <select id="restore-mode">
+                    <option value="skip">Skip plugins that already exist</option>
+                    <option value="replace">Replace plugins that already exist</option>
+                  </select>
+                </div>
+
+                <div class="field">
+                  <label for="restore-slugs">
+                    Only these slugs (optional, comma-separated)
+                  </label>
+                  <input
+                    id="restore-slugs"
+                    type="text"
+                    autocomplete="off"
+                    placeholder="e.g. github-demo, linear-demo"
+                  />
+                </div>
+
+                <div class="action-row">
+                  <button id="restore-button" type="button">Restore</button>
+                </div>
+              </div>
+            </div>
+
+            <div id="restore-results" class="restore-results" hidden>
+              <h3>Restore results</h3>
+              <p id="restore-summary" class="muted" role="status"></p>
+              <div id="restore-result-list" class="result-list"></div>
+            </div>
+          </section>
+        </section>
+      </main>
+    </div>
 
     <div id="toast" class="toast" role="status" aria-live="polite" hidden></div>
 
@@ -340,6 +437,39 @@
         </div>
         <div class="action-row dialog-actions">
           <button id="account-save" type="submit">Save account</button>
+        </div>
+      </form>
+    </dialog>
+
+    <dialog
+      id="repo-settings-dialog"
+      class="dialog connect-dialog"
+      aria-labelledby="repo-settings-title"
+    >
+      <div class="dialog-head">
+        <h2 id="repo-settings-title">Repository settings</h2>
+        <button id="repo-settings-cancel" type="button" class="secondary">Cancel</button>
+      </div>
+      <form id="repo-settings-form" class="dialog-body">
+        <p class="muted repo-settings-intro">
+          Configure the GitHub repository that provides plugin examples.
+        </p>
+        <div class="field">
+          <label for="repo-url">Repository URL</label>
+          <input
+            id="repo-url"
+            type="text"
+            autocomplete="off"
+            placeholder="github.com/owner/repo"
+          />
+          <p class="field-hint" id="repo-url-hint">
+            Enter github.com/owner/repo. A full secure GitHub link is also accepted.
+            Leave this field blank to clear the configured repository.
+          </p>
+        </div>
+        <p class="error" id="repo-settings-error" role="alert" hidden></p>
+        <div class="action-row dialog-actions">
+          <button id="repo-settings-save" type="submit">Save</button>
         </div>
       </form>
     </dialog>

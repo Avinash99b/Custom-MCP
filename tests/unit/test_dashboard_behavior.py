@@ -141,6 +141,25 @@ function makeEnv() {
   const replaced = [];
   const assigned = [];
   const restorePosts = [];
+  const pluginsCalls = [];
+  const exampleGets = [];
+  const exampleSettingsCalls = [];
+  const exampleInstallPosts = [];
+  let exampleSettingsValue = null;
+  let examplesResponse = {
+    configured: false,
+    repo_url: null,
+    branch: null,
+    examples: [],
+    warnings: [],
+  };
+  let examplesDeferred = false;
+  const examplesPending = [];
+  let installResponse = {
+    results: [],
+    summary: { installed: 0, replaced: 0, exists: 0, failed: 0 },
+  };
+  let settingsPutError = null;
   let currentHash = "";
   const location = {
     get hash() { return currentHash; },
@@ -181,13 +200,70 @@ function makeEnv() {
   function fetchStub(url, init) {
     const method = ((init && init.method) || "GET").toUpperCase();
     if (url === "/api/session") return Promise.resolve(makeResponse(200, { authenticated: true }));
-    if (url === "/api/plugins")
+    if (url === "/api/plugins" && method === "GET") {
+      pluginsCalls.push(url);
       return Promise.resolve(makeResponse(200, {
         plugins: [
           pluginRow("hello", "Hello", "connected", "none"),
           pluginRow("apikey-demo", "apikey_demo", "not_connected", "api_key"),
         ],
       }));
+    }
+    if (url === "/api/examples/settings") {
+      if (method === "GET") {
+        return Promise.resolve(makeResponse(200, { repo_url: exampleSettingsValue }));
+      }
+      if (method === "PUT") {
+        const body = init && init.body ? JSON.parse(init.body) : null;
+        exampleSettingsCalls.push({
+          method,
+          body,
+          headers: init && init.headers ? init.headers : {},
+        });
+        if (settingsPutError) return Promise.resolve(settingsPutError);
+        exampleSettingsValue = body && body.repo_url ? body.repo_url : null;
+        return Promise.resolve(makeResponse(200, { repo_url: exampleSettingsValue }));
+      }
+    }
+    if (url === "/api/examples" && method === "GET") {
+      exampleGets.push(url);
+      let responseBody = examplesResponse;
+      if (!responseBody.configured && exampleSettingsValue) {
+        responseBody = {
+          configured: true,
+          repo_url: exampleSettingsValue,
+          branch: "main",
+          examples: [],
+          warnings: [],
+        };
+      } else if (responseBody.configured && exampleSettingsValue && !responseBody.repo_url) {
+        responseBody = Object.assign({}, responseBody, { repo_url: exampleSettingsValue });
+      }
+      if (examplesDeferred) {
+        return new Promise((resolve) => { examplesPending.push(resolve); });
+      }
+      return Promise.resolve(makeResponse(200, responseBody));
+    }
+    if (url === "/api/examples/install" && method === "POST") {
+      const body = init && init.body ? JSON.parse(init.body) : null;
+      exampleInstallPosts.push({
+        url,
+        body,
+        headers: init && init.headers ? init.headers : {},
+      });
+      if (examplesResponse && Array.isArray(examplesResponse.examples)) {
+        examplesResponse.examples = examplesResponse.examples.map((ex) => {
+          if (body && Array.isArray(body.slugs) && body.slugs.indexOf(ex.slug) !== -1) {
+            return Object.assign({}, ex, {
+              installed: true,
+              installed_version: ex.version || "1.0.0",
+            });
+          }
+          return ex;
+        });
+      }
+      return Promise.resolve(makeResponse(200, installResponse));
+    }
     if (url.indexOf("/api/restore") === 0 && method === "POST") {
       restorePosts.push(url);
       return Promise.resolve(makeResponse(200, {
@@ -247,6 +323,17 @@ function makeEnv() {
     sandbox, registry, listeners, deleteCalls, connectPosts, confirmMessages,
     replaced, assigned, restorePosts, detailPending, reloadPending, deletePending,
     connectPending, disconnectPending, makeResponse,
+    pluginsCalls, exampleGets, exampleSettingsCalls, exampleInstallPosts,
+    examplesPending,
+    setExampleSettingsValue(v) { exampleSettingsValue = v; },
+    setExamplesResponse(v) { examplesResponse = v; },
+    setExamplesDeferred(v) { examplesDeferred = !!v; },
+    resolveExamples(resp) {
+      const resolve = examplesPending.shift();
+      if (resolve) { resolve(resp || makeResponse(200, examplesResponse)); }
+    },
+    setInstallResponse(v) { installResponse = v; },
+    setSettingsPutError(v) { settingsPutError = v; },
     setHash(v) { currentHash = v; },
     getHash() { return currentHash; },
     fireHash() { (listeners["hashchange"] || []).slice().forEach((fn) => fn({})); },
@@ -1048,8 +1135,306 @@ async function scenarioConnectInfo() {
   };
 }
 
+// Navigation routes switch views, highlight the active sidebar link, and keep
+// plugin detail routes over the plugins view.
+async function scenarioRouteSwitch() {
+  const env = makeEnv();
+  vm.runInContext(source, env.sandbox, { filename: "app.js" });
+  await tick();
+  await tick();
+  const snapshot = () => ({
+    plugins_hidden: env.registry["view-plugins"].hidden,
+    examples_hidden: env.registry["view-examples"].hidden,
+    settings_hidden: env.registry["view-settings"].hidden,
+    plugins_active: env.registry["nav-plugins"].classList.contains("active"),
+    examples_active: env.registry["nav-examples"].classList.contains("active"),
+    settings_active: env.registry["nav-settings"].classList.contains("active"),
+    plugins_current: env.registry["nav-plugins"].attributes["aria-current"],
+    examples_current: env.registry["nav-examples"].attributes["aria-current"],
+    settings_current: env.registry["nav-settings"].attributes["aria-current"],
+  });
+  const result = { initial: snapshot() };
+  env.setHash("#/examples");
+  env.fireHash();
+  await tick();
+  await tick();
+  result.examples = snapshot();
+  env.setHash("#/settings");
+  env.fireHash();
+  await tick();
+  await tick();
+  result.settings = snapshot();
+  env.setHash("#/plugins/hello");
+  env.fireHash();
+  await tick();
+  env.resolveDetail("hello", env.makeResponse(200, detail("hello")));
+  await tick();
+  await tick();
+  result.plugin_route = snapshot();
+  result.plugin_dialog_open = env.registry["detail-dialog"].open;
+  return result;
+}
+
+// Mobile navigation drawer opens from the header toggle and closes from the
+// backdrop, Escape key, or a navigation link click.
+async function scenarioMobileToggle() {
+  const env = makeEnv();
+  vm.runInContext(source, env.sandbox, { filename: "app.js" });
+  await tick();
+  await tick();
+  const snapshot = () => ({
+    open: env.registry["sidebar"].classList.contains("open"),
+    backdrop_hidden: env.registry["sidebar-backdrop"].hidden,
+    expanded: env.registry["sidebar-toggle"].attributes["aria-expanded"],
+    label: env.registry["sidebar-toggle"].attributes["aria-label"],
+  });
+  const result = { initial: snapshot() };
+  env.registry["sidebar-toggle"].dispatch("click");
+  result.opened = snapshot();
+  env.registry["sidebar-backdrop"].dispatch("click");
+  result.closed_by_backdrop = snapshot();
+  env.registry["sidebar-toggle"].dispatch("click");
+  env.registry["nav-examples"].dispatch("click");
+  result.closed_by_nav = snapshot();
+  env.registry["sidebar-toggle"].dispatch("click");
+  (env.listeners["keydown"] || []).forEach((fn) => fn({ key: "Escape" }));
+  result.closed_by_escape = snapshot();
+  return result;
+}
+
+// The examples view renders valid/installed/invalid rows, gates selection on
+// the replace toggle, posts selected slugs, shows results, and reloads both the
+// examples scan and plugin summaries.
+async function scenarioExamplesInstall() {
+  const env = makeEnv();
+  env.setExamplesResponse({
+    configured: true,
+    repo_url: "https://github.com/acme/plugins",
+    branch: "main",
+    warnings: ["One example could not be parsed."],
+    examples: [
+      {
+        slug: "sentry",
+        display_name: "Sentry",
+        description: "Sentry integration",
+        version: "1.2.0",
+        auth_modes: ["oauth", "api_key"],
+        path: "examples/sentry",
+        files: ["plugin.json", "plugin.py"],
+        installed: false,
+        installed_version: null,
+        valid: true,
+        error: null,
+      },
+      {
+        slug: "linear",
+        display_name: "Linear",
+        description: "Linear integration",
+        version: "2.0.0",
+        auth_modes: ["api_key"],
+        path: "examples/linear",
+        files: ["plugin.json"],
+        installed: true,
+        installed_version: "1.0.0",
+        valid: true,
+        error: null,
+      },
+      {
+        slug: "broken",
+        display_name: "Broken",
+        description: "Invalid example",
+        version: "0.1.0",
+        auth_modes: [],
+        path: "examples/broken",
+        files: [],
+        installed: false,
+        installed_version: null,
+        valid: false,
+        error: "Missing manifest",
+      },
+    ],
+  });
+  env.setInstallResponse({
+    results: [
+      { slug: "sentry", outcome: "installed", message: "Installed sentry." },
+      { slug: "linear", outcome: "replaced", message: "Replaced linear." },
+    ],
+    summary: { installed: 1, replaced: 1, exists: 0, failed: 0 },
+  });
+  vm.runInContext(source, env.sandbox, { filename: "app.js" });
+  await tick();
+  await tick();
+  const getsBefore = env.exampleGets.length;
+  const pluginsBefore = env.pluginsCalls.length;
+  env.setHash("#/examples");
+  env.fireHash();
+  await tick();
+  await tick();
+  await tick();
+  const list = env.registry["examples-list"];
+  const result = {
+    gets_before: getsBefore,
+    plugins_before: pluginsBefore,
+    row_count: findTag(list, "ARTICLE").length,
+    repo_url: env.registry["examples-repo-url"].textContent,
+    branch: env.registry["examples-branch"].textContent,
+    warnings_hidden: env.registry["examples-warnings"].hidden,
+    warning_items: findTag(env.registry["examples-warnings"], "LI").map((n) => n._text),
+    empty_hidden: env.registry["examples-empty"].hidden,
+    toolbar_hidden: env.registry["examples-toolbar"].hidden,
+    add_disabled_initial: env.registry["examples-add-selected"].disabled,
+  };
+  let inputs = findTag(list, "INPUT");
+  result.enabled_initial = inputs.map((cb) => !cb.disabled);
+  inputs[0].checked = true;
+  inputs[0].dispatch("change");
+  result.add_disabled_after_select = env.registry["examples-add-selected"].disabled;
+  env.registry["examples-replace"].checked = true;
+  env.registry["examples-replace"].dispatch("change");
+  await tick();
+  inputs = findTag(list, "INPUT");
+  result.enabled_with_replace = inputs.map((cb) => !cb.disabled);
+  result.selection_preserved = inputs[0].checked;
+  inputs[1].checked = true;
+  inputs[1].dispatch("change");
+  env.registry["examples-add-selected"].dispatch("click");
+  for (let i = 0; i < 8; i += 1) { await tick(); }
+  result.install_posts = env.exampleInstallPosts.slice();
+  result.add_disabled_after_install = env.registry["examples-add-selected"].disabled;
+  result.results_hidden = env.registry["examples-results"].hidden;
+  result.result_summary = env.registry["examples-results-summary"].textContent;
+  result.result_row_count = findTag(env.registry["examples-result-list"], "DIV").length;
+  result.outcome_texts = findTag(env.registry["examples-result-list"], "SPAN")
+    .filter((n) => n.className && n.className.indexOf("badge") !== -1)
+    .map((n) => n._text);
+  result.example_gets_delta = env.exampleGets.length - getsBefore;
+  result.plugins_delta = env.pluginsCalls.length - pluginsBefore;
+  return result;
+}
+
+// Repository settings load on dialog open, normalize a schemeless repo input
+// before PUT, close on success, refresh the examples scan, and allow clearing.
+async function scenarioRepoSettings() {
+  const env = makeEnv();
+  vm.runInContext(source, env.sandbox, { filename: "app.js" });
+  await tick();
+  await tick();
+  env.setHash("#/examples");
+  env.fireHash();
+  await tick();
+  await tick();
+  const result = {
+    empty_hidden: env.registry["examples-empty"].hidden,
+    toolbar_hidden: env.registry["examples-toolbar"].hidden,
+    list_hidden: env.registry["examples-list"].hidden,
+  };
+  env.registry["examples-open-settings"].dispatch("click");
+  await tick();
+  await tick();
+  result.dialog_open_after_setup = env.registry["repo-settings-dialog"].open;
+  result.input_value_initial = env.registry["repo-url"].value;
+  env.registry["repo-settings-cancel"].dispatch("click");
+  await tick();
+  result.dialog_open_after_cancel = env.registry["repo-settings-dialog"].open;
+  env.registry["repo-settings-button"].dispatch("click");
+  await tick();
+  await tick();
+  result.dialog_open_after_gear = env.registry["repo-settings-dialog"].open;
+  const getsBefore = env.exampleGets.length;
+  env.registry["repo-url"].value = "github.com/acme/plugins";
+  env.registry["repo-settings-form"].dispatch("submit");
+  for (let i = 0; i < 6; i += 1) { await tick(); }
+  result.puts_after_save = env.exampleSettingsCalls.slice();
+  result.dialog_open_after_save = env.registry["repo-settings-dialog"].open;
+  result.toast = env.registry["toast"].textContent;
+  result.example_gets_delta = env.exampleGets.length - getsBefore;
+  result.repo_url_after_save = env.registry["examples-repo-url"].textContent;
+  result.empty_hidden_after_save = env.registry["examples-empty"].hidden;
+  result.toolbar_hidden_after_save = env.registry["examples-toolbar"].hidden;
+  env.registry["repo-settings-button"].dispatch("click");
+  await tick();
+  await tick();
+  result.input_value_reopened = env.registry["repo-url"].value;
+  env.registry["repo-url"].value = "";
+  env.registry["repo-settings-form"].dispatch("submit");
+  for (let i = 0; i < 6; i += 1) { await tick(); }
+  result.puts_after_clear = env.exampleSettingsCalls.slice();
+  result.toast_after_clear = env.registry["toast"].textContent;
+  result.empty_hidden_after_clear = env.registry["examples-empty"].hidden;
+  return result;
+}
+
+// Repository settings validation errors stay in the dialog and re-enable save.
+async function scenarioRepoSettingsError() {
+  const env = makeEnv();
+  env.setSettingsPutError(env.makeResponse(422, {
+    error: { code: "validation_error", message: "Enter a GitHub repository URL." },
+  }));
+  vm.runInContext(source, env.sandbox, { filename: "app.js" });
+  await tick();
+  await tick();
+  env.setHash("#/examples");
+  env.fireHash();
+  await tick();
+  await tick();
+  env.registry["repo-settings-button"].dispatch("click");
+  await tick();
+  await tick();
+  env.registry["repo-url"].value = "github.com/acme/plugins";
+  env.registry["repo-settings-form"].dispatch("submit");
+  await tick();
+  await tick();
+  return {
+    dialog_open: env.registry["repo-settings-dialog"].open,
+    error_hidden: env.registry["repo-settings-error"].hidden,
+    error_text: env.registry["repo-settings-error"].textContent,
+    save_disabled: env.registry["repo-settings-save"].disabled,
+    puts: env.exampleSettingsCalls.slice(),
+  };
+}
+
+// A slow examples scan that resolves after navigating away must not render
+// into the hidden examples view.
+async function scenarioExamplesStaleRoute() {
+  const env = makeEnv();
+  vm.runInContext(source, env.sandbox, { filename: "app.js" });
+  await tick();
+  await tick();
+  env.setExamplesDeferred(true);
+  env.setHash("#/examples");
+  env.fireHash();
+  await tick();
+  const pendingCount = env.examplesPending.length;
+  env.setHash("#/settings");
+  env.fireHash();
+  await tick();
+  await tick();
+  env.resolveExamples(env.makeResponse(200, {
+    configured: true,
+    repo_url: "https://github.com/stale/repo",
+    branch: "main",
+    examples: [],
+    warnings: [],
+  }));
+  await tick();
+  await tick();
+  return {
+    pending_count: pendingCount,
+    repo_url: env.registry["examples-repo-url"].textContent,
+    examples_hidden: env.registry["view-examples"].hidden,
+    settings_hidden: env.registry["view-settings"].hidden,
+    nav_settings_active: env.registry["nav-settings"].classList.contains("active"),
+  };
+}
+
 const scenarios = {
   race: scenarioRace,
+  route_switch: scenarioRouteSwitch,
+  mobile_toggle: scenarioMobileToggle,
+  examples_install: scenarioExamplesInstall,
+  repo_settings: scenarioRepoSettings,
+  repo_settings_error: scenarioRepoSettingsError,
+  examples_stale_route: scenarioExamplesStaleRoute,
   backup_restore: scenarioBackupRestore,
   connect_navigate: scenarioConnectNavigate,
   connect_normal: scenarioConnectNormal,
@@ -1267,3 +1652,119 @@ def test_accounts_render_clear_schemas_are_lazy_and_tools_are_cached(tmp_path: P
     assert result["same_tool_node"] is True, result
     assert result["loading_accounts"] == "Loading accounts…", result
     assert result["empty_accounts"] == ["No accounts."], result
+
+
+def test_routes_switch_views_and_sidebar_active_state(tmp_path: Path) -> None:
+    result = _run("route_switch", tmp_path)
+    assert result["initial"]["plugins_hidden"] is False, result
+    assert result["initial"]["examples_hidden"] is True, result
+    assert result["initial"]["settings_hidden"] is True, result
+    assert result["initial"]["plugins_active"] is True, result
+    assert result["initial"]["plugins_current"] == "page", result
+    assert result["examples"]["plugins_hidden"] is True, result
+    assert result["examples"]["examples_hidden"] is False, result
+    assert result["examples"]["examples_active"] is True, result
+    assert result["examples"]["examples_current"] == "page", result
+    assert result["examples"]["plugins_current"] == "false", result
+    assert result["settings"]["examples_hidden"] is True, result
+    assert result["settings"]["settings_hidden"] is False, result
+    assert result["settings"]["settings_active"] is True, result
+    assert result["settings"]["settings_current"] == "page", result
+    assert result["plugin_route"]["plugins_hidden"] is False, result
+    assert result["plugin_route"]["examples_hidden"] is True, result
+    assert result["plugin_route"]["plugins_active"] is True, result
+    assert result["plugin_dialog_open"] is True, result
+
+
+def test_mobile_sidebar_toggle_closes_on_backdrop_nav_and_escape(
+    tmp_path: Path,
+) -> None:
+    result = _run("mobile_toggle", tmp_path)
+    assert result["initial"]["open"] is False, result
+    assert result["initial"]["backdrop_hidden"] is True, result
+    assert result["opened"]["open"] is True, result
+    assert result["opened"]["backdrop_hidden"] is False, result
+    assert result["opened"]["expanded"] == "true", result
+    assert result["opened"]["label"] == "Close navigation", result
+    assert result["closed_by_backdrop"]["open"] is False, result
+    assert result["closed_by_backdrop"]["backdrop_hidden"] is True, result
+    assert result["closed_by_nav"]["open"] is False, result
+    assert result["closed_by_escape"]["open"] is False, result
+
+
+def test_examples_render_selection_and_install_flow(tmp_path: Path) -> None:
+    result = _run("examples_install", tmp_path)
+    assert result["row_count"] == 3, result
+    assert result["repo_url"] == "https://github.com/acme/plugins", result
+    assert "main" in result["branch"], result
+    assert result["warnings_hidden"] is False, result
+    assert result["warning_items"] == ["One example could not be parsed."], result
+    assert result["empty_hidden"] is True, result
+    assert result["toolbar_hidden"] is False, result
+    assert result["add_disabled_initial"] is True, result
+    assert result["enabled_initial"] == [True, False, False], result
+    assert result["add_disabled_after_select"] is False, result
+    assert result["enabled_with_replace"] == [True, True, False], result
+    assert result["selection_preserved"] is True, result
+    assert len(result["install_posts"]) == 1, result
+    post = result["install_posts"][0]
+    assert post["url"] == "/api/examples/install", result
+    assert post["body"] == {"slugs": ["linear", "sentry"], "replace": True}, result
+    assert post["headers"]["Content-Type"] == "application/json", result
+    assert result["add_disabled_after_install"] is True, result
+    assert result["results_hidden"] is False, result
+    assert (
+        result["result_summary"]
+        == "Installed 1, replaced 1, already installed 0, failed 0."
+    ), result
+    assert result["result_row_count"] == 2, result
+    assert result["outcome_texts"] == ["Installed", "Replaced"], result
+    assert result["example_gets_delta"] >= 1, result
+    assert result["plugins_delta"] >= 1, result
+
+
+def test_repo_settings_dialog_saves_normalizes_and_clears(tmp_path: Path) -> None:
+    result = _run("repo_settings", tmp_path)
+    assert result["empty_hidden"] is False, result
+    assert result["toolbar_hidden"] is True, result
+    assert result["list_hidden"] is True, result
+    assert result["dialog_open_after_setup"] is True, result
+    assert result["input_value_initial"] == "", result
+    assert result["dialog_open_after_cancel"] is False, result
+    assert result["dialog_open_after_gear"] is True, result
+    assert len(result["puts_after_save"]) == 1, result
+    save = result["puts_after_save"][0]
+    assert save["method"] == "PUT", result
+    assert save["body"] == {"repo_url": "https://github.com/acme/plugins"}, result
+    assert save["headers"]["Content-Type"] == "application/json", result
+    assert result["dialog_open_after_save"] is False, result
+    assert "Repository saved" in result["toast"], result
+    assert result["example_gets_delta"] == 1, result
+    assert result["repo_url_after_save"] == "https://github.com/acme/plugins", result
+    assert result["empty_hidden_after_save"] is True, result
+    assert result["toolbar_hidden_after_save"] is False, result
+    assert result["input_value_reopened"] == "https://github.com/acme/plugins", result
+    assert len(result["puts_after_clear"]) == 2, result
+    assert result["puts_after_clear"][1]["body"] == {"repo_url": ""}, result
+    assert "cleared" in result["toast_after_clear"], result
+    assert result["empty_hidden_after_clear"] is False, result
+
+
+def test_repo_settings_errors_stay_in_dialog(tmp_path: Path) -> None:
+    result = _run("repo_settings_error", tmp_path)
+    assert result["dialog_open"] is True, result
+    assert result["error_hidden"] is False, result
+    assert result["error_text"] == "Enter a GitHub repository URL.", result
+    assert result["save_disabled"] is False, result
+    assert len(result["puts"]) == 1, result
+
+
+def test_stale_examples_response_cannot_render_after_route_change(
+    tmp_path: Path,
+) -> None:
+    result = _run("examples_stale_route", tmp_path)
+    assert result["pending_count"] == 1, result
+    assert result["repo_url"] != "https://github.com/stale/repo", result
+    assert result["examples_hidden"] is True, result
+    assert result["settings_hidden"] is False, result
+    assert result["nav_settings_active"] is True, result

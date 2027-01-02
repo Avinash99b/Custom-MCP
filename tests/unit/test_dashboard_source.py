@@ -93,6 +93,36 @@ REQUIRED_IDS = (
     "connect-info",
     "connect-submit",
     "connect-cancel",
+    "sidebar",
+    "sidebar-backdrop",
+    "sidebar-toggle",
+    "nav-plugins",
+    "nav-examples",
+    "nav-settings",
+    "repo-settings-button",
+    "view-plugins",
+    "view-examples",
+    "view-settings",
+    "examples-repo-url",
+    "examples-branch",
+    "examples-refresh",
+    "examples-warnings",
+    "examples-empty",
+    "examples-open-settings",
+    "examples-toolbar",
+    "examples-replace",
+    "examples-add-selected",
+    "examples-list",
+    "examples-results",
+    "examples-results-summary",
+    "examples-result-list",
+    "repo-settings-dialog",
+    "repo-settings-cancel",
+    "repo-settings-form",
+    "repo-url",
+    "repo-url-hint",
+    "repo-settings-error",
+    "repo-settings-save",
 )
 
 _HANDLER_ATTR = re.compile(r"\son[a-z]+\s*=")
@@ -261,3 +291,61 @@ def test_css_avoids_backdrop_blur_and_adds_containment() -> None:
     assert "backdrop-filter" not in styles
     assert "content-visibility" in styles
     assert "contain-intrinsic-size" in styles
+
+
+def test_index_html_has_sidebar_navigation_and_route_views() -> None:
+    index = _read(INDEX_HTML)
+    assert 'id="sidebar"' in index
+    assert 'aria-label="Primary navigation"' in index
+    for nav_id, href in (
+        ("nav-plugins", "#/"),
+        ("nav-examples", "#/examples"),
+        ("nav-settings", "#/settings"),
+    ):
+        tag_start = index.index(f'id="{nav_id}"')
+        tag = index[max(0, tag_start - 120) : tag_start + 160]
+        assert f'href="{href}"' in tag, f"{nav_id} must link to {href}"
+    for view_id in ("view-plugins", "view-examples", "view-settings"):
+        assert f'id="{view_id}"' in index
+
+
+def test_app_js_supports_sidebar_and_route_switching() -> None:
+    source = _read(APP_JS)
+    assert "function setSidebarOpen" in source
+    assert "sidebar-toggle" in source
+    assert "sidebar-backdrop" in source
+    assert "function showView" in source
+    assert 'path === "/examples"' in source
+    assert 'path === "/settings"' in source
+    assert 'nav-plugins' in source and 'nav-examples' in source and 'nav-settings' in source
+
+
+def test_app_js_drives_examples_and_repo_settings_endpoints() -> None:
+    source = _read(APP_JS)
+    assert '"/api/examples"' in source
+    assert '"/api/examples/settings"' in source
+    assert '"/api/examples/install"' in source
+    assert 'method: "PUT"' in source
+    assert 'body: JSON.stringify({ repo_url: value })' in source
+    assert "normalizeRepoUrlInput" in source
+    assert '"https" + "://"' in source
+    assert "repo-settings-button" in source
+    assert "examples-open-settings" in source
+
+
+def test_examples_view_guards_stale_responses_and_double_submits() -> None:
+    source = _read(APP_JS)
+    assert 'tokenIsCurrent("examples", token)' in source
+    assert 'currentPath() !== "/examples"' in source
+    assert "examplesInstallBusy" in source
+    assert 'tokenIsCurrent("examplesInstall", token)' in source
+
+
+def test_examples_rendering_is_dom_only_and_escape_safe() -> None:
+    index = _read(INDEX_HTML)
+    assert 'id="examples-open-settings"' in index
+    source = _read(APP_JS)
+    assert "renderExamplesList" in source
+    assert "renderExampleResults" in source
+    assert "examplesSelection" in source
+    assert "item.valid === false" in source or "example.valid === false" in source

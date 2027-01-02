@@ -24,6 +24,7 @@ from custom_mcp.api.errors import (
     http_exception_handler,
     unhandled_exception_handler,
 )
+from custom_mcp.api.examples import examples_routes
 from custom_mcp.api.oauth import oauth_routes
 from custom_mcp.api.plugins import plugin_routes
 from custom_mcp.auth.base import Authenticator
@@ -176,6 +177,7 @@ def _routes(mcp_router: MCPRouter) -> list[Route | Mount]:
         *auth_routes,
         *plugin_routes,
         *backup_routes,
+        *examples_routes,
         # The public OAuth callback must precede the ``/mcp`` catchall so a
         # provider callback is never dispatched as MCP traffic.
         *oauth_routes,

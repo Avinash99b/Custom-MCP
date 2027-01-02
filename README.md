@@ -436,7 +436,10 @@ same-origin JSON endpoints using DOM APIs only.
 
 ### Plugin grid
 
-The grid lists every installed plugin (sorted by slug) from `GET /api/plugins`
+The dashboard has a side navigation bar with **Plugins**, **Plugin Examples**
+and **Settings** views (a collapsible drawer on narrow screens), plus a gear
+button in the top-right header for repository settings. The Plugins view lists
+every installed plugin (sorted by slug) from `GET /api/plugins`
 and shows the display name, version, load state, connection status and the
 current tool count per row (the tool names and schemas are shown in the detail
 dialog). A summary strip counts the plugins and flags the
@@ -448,6 +451,23 @@ Use the import control to upload a plugin ZIP: the browser POSTs the file to
 `POST /api/plugins/import`. If the package's slug is already installed the
 import is rejected with `plugin_exists`, and the dashboard prompts you to
 confirm a replacement before retrying with `mode=replace`.
+
+### Plugin Examples
+
+The **Plugin Examples** view scans the `plugin_examples/` folder of a configured
+public GitHub repository (no token; the repository's default branch is used).
+Open the top-right gear button, enter a repository URL such as
+`https://github.com/owner/repo`, and save it; settings are persisted server-side
+under `core:examples:repo_url`. The scanner reads each example's
+`manifest.json` and lists valid and invalid examples with display name, version,
+auth modes, file list and installed status. Select examples (tick **Replace
+installed examples** to allow replacing an already-installed slug) and click
+**Add selected** to download the example files, package them as a plugin ZIP and
+install them through the normal plugin manager. Backend endpoints:
+
+- `GET /api/examples/settings` / `PUT /api/examples/settings`
+- `GET /api/examples`
+- `POST /api/examples/install`
 
 ### Plugin detail
 
@@ -491,7 +511,7 @@ and plugin logs and diagnostics are redacted server-side.
 
 ### Backup and restore
 
-The **Settings** area backs up and restores the whole install.
+The **Settings** view in the sidebar backs up and restores the whole install.
 
 > **The backup ZIP is sensitive.** New format v2 backups keep credential values
 > encrypted (needing the same `CREDENTIALS_MASTER_KEY` to restore) and include
