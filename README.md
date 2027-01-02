@@ -367,7 +367,8 @@ examples live in `plugin_examples/`:
   (persistent agent memory, graph, rooms, vault),
   [`spotify`](plugin_examples/spotify/README.md) (OAuth PKCE: search, playlists,
   library, playback), [`hubspot`](plugin_examples/hubspot/README.md) (contacts,
-  companies, deals, pipelines, owners) and
+  companies, deals, pipelines, owners), [`clickup`](plugin_examples/clickup/README.md)
+  (spaces, folders, lists, tasks, comments) and
   [`northflank`](plugin_examples/northflank/README.md) (projects, services,
   deployments, builds, jobs, secrets).
 

@@ -1,0 +1,11 @@
+{
+  "name": "clickup",
+  "display_name": "ClickUp",
+  "description": "ClickUp connector: workspaces, spaces, folders, lists, tasks and task comments using a ClickUp personal API token over the API v2.",
+  "version": "1.0.0",
+  "entry": "plugin:ClickUpPlugin",
+  "auth_modes": ["api_key"],
+  "min_core_version": "0.1.0",
+  "author": "Custom MCP",
+  "homepage": "https://clickup.com/api"
+}
