@@ -1,0 +1,11 @@
+{
+  "name": "hubspot",
+  "display_name": "HubSpot",
+  "description": "HubSpot CRM connector: contacts, companies, deals, deal pipelines and owners via the HubSpot CRM API v3 using a private app access token.",
+  "version": "1.0.0",
+  "entry": "plugin:HubSpotPlugin",
+  "auth_modes": ["api_key"],
+  "min_core_version": "0.1.0",
+  "author": "Custom MCP",
+  "homepage": "https://developers.hubspot.com/docs/api/overview"
+}

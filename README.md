@@ -366,7 +366,8 @@ examples live in `plugin_examples/`:
   (zones, DNS, cache, Workers), [`mnemoverse`](plugin_examples/mnemoverse/README.md)
   (persistent agent memory, graph, rooms, vault),
   [`spotify`](plugin_examples/spotify/README.md) (OAuth PKCE: search, playlists,
-  library, playback) and
+  library, playback), [`hubspot`](plugin_examples/hubspot/README.md) (contacts,
+  companies, deals, pipelines, owners) and
   [`northflank`](plugin_examples/northflank/README.md) (projects, services,
   deployments, builds, jobs, secrets).
 
